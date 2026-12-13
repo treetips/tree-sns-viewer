@@ -7,16 +7,96 @@ use crate::i18n::{system_lang, Lang};
 /// アプリケーション設定。保存先は README 記載の ~/.config/tree-sns-viewer/settings.json。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
-    #[serde(default = "default_reload_interval_secs")]
-    reload_interval_secs: u64,
-    #[serde(default = "default_periodic_reload_interval_hours")]
-    periodic_reload_interval_hours: u64,
+    #[serde(default = "default_columns", deserialize_with = "deserialize_columns")]
+    columns: Vec<SnsService>,
+    #[serde(flatten)]
+    x: PlatformSettings,
+    #[serde(default)]
+    bluesky: PlatformSettings,
     #[serde(default)]
     appearance_index: usize,
     #[serde(default = "default_language_index")]
     language_index: usize,
     #[serde(default = "default_font_size_index")]
     font_size_index: usize,
+    #[serde(default)]
+    window_width: Option<f32>,
+    #[serde(default)]
+    window_height: Option<f32>,
+    #[serde(default)]
+    settings_window_width: Option<f32>,
+    #[serde(default)]
+    settings_window_height: Option<f32>,
+}
+
+/// 列に表示するサービス。設定ファイルでは小文字の名前で保存する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnsService {
+    X,
+    Bluesky,
+}
+
+/// 列の上限。WebViewを同時に開く数に上限を設け、意図しない増殖を防ぐ。
+pub const MAX_COLUMNS: usize = 4;
+
+fn default_columns() -> Vec<SnsService> {
+    vec![SnsService::X]
+}
+
+/// 列を寛容にパースする。未知のサービス名や不正な値はXに寄せ、配列でない場合は既定値にする。
+/// 1要素の不正で設定ファイル全体を初期化しないため（Why not 厳密パースか: typoで全設定が消えるため）。
+fn deserialize_columns<'de, D>(deserializer: D) -> Result<Vec<SnsService>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| match item.as_str() {
+                Some("bluesky") => SnsService::Bluesky,
+                _ => SnsService::X,
+            })
+            .collect(),
+        _ => default_columns(),
+    })
+}
+
+impl SnsService {
+    /// プルダウンの選択肢としての位置。
+    pub fn index(self) -> usize {
+        match self {
+            SnsService::X => 0,
+            SnsService::Bluesky => 1,
+        }
+    }
+
+    /// プルダウンの位置からサービスを解決する。範囲外はXにする。
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => SnsService::Bluesky,
+            _ => SnsService::X,
+        }
+    }
+
+    /// 列の初期表示URL。
+    pub fn home_url(self) -> &'static str {
+        match self {
+            SnsService::X => "https://x.com/home",
+            SnsService::Bluesky => "https://bsky.app/",
+        }
+    }
+}
+
+/// サービスごとの設定。Xは既存形式と互換にフラットで保存し、Blueskyは bluesky 配下に保存する。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlatformSettings {
+    #[serde(default = "default_reload_interval_secs")]
+    reload_interval_secs: u64,
+    #[serde(default = "default_periodic_reload_interval_hours")]
+    periodic_reload_interval_hours: u64,
     #[serde(default = "default_true")]
     hover_preview_enabled: bool,
     #[serde(default)]
@@ -29,14 +109,96 @@ pub struct Settings {
     home_tab_index: usize,
     #[serde(default)]
     following_sort_index: usize,
-    #[serde(default)]
-    window_width: Option<f32>,
-    #[serde(default)]
-    window_height: Option<f32>,
-    #[serde(default)]
-    settings_window_width: Option<f32>,
-    #[serde(default)]
-    settings_window_height: Option<f32>,
+}
+
+impl Default for PlatformSettings {
+    fn default() -> Self {
+        Self {
+            reload_interval_secs: DEFAULT_RELOAD_INTERVAL_SECS,
+            periodic_reload_interval_hours: DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS,
+            hover_preview_enabled: true,
+            hover_preview_audio_enabled: false,
+            video_auto_load_enabled: false,
+            show_ads_enabled: true,
+            home_tab_index: default_home_tab_index(),
+            following_sort_index: FOLLOWING_SORT_LATEST,
+        }
+    }
+}
+
+impl PlatformSettings {
+    /// 範囲外の数値を既定範囲に丸める。
+    pub fn normalize(&mut self) {
+        self.reload_interval_secs = clamp_reload_interval_secs(self.reload_interval_secs);
+        self.periodic_reload_interval_hours =
+            clamp_periodic_reload_interval_hours(self.periodic_reload_interval_hours);
+        self.home_tab_index = self.home_tab_index.min(HOME_TAB_FOLLOWING);
+        self.following_sort_index = self.following_sort_index.min(FOLLOWING_SORT_POPULAR);
+    }
+
+    pub fn reload_interval_secs(&self) -> u64 {
+        self.reload_interval_secs
+    }
+
+    pub fn set_reload_interval_secs(&mut self, secs: u64) {
+        self.reload_interval_secs = clamp_reload_interval_secs(secs);
+    }
+
+    pub fn periodic_reload_interval_hours(&self) -> u64 {
+        self.periodic_reload_interval_hours
+    }
+
+    pub fn set_periodic_reload_interval_hours(&mut self, hours: u64) {
+        self.periodic_reload_interval_hours = clamp_periodic_reload_interval_hours(hours);
+    }
+
+    pub fn hover_preview_enabled(&self) -> bool {
+        self.hover_preview_enabled
+    }
+
+    pub fn set_hover_preview_enabled(&mut self, enabled: bool) {
+        self.hover_preview_enabled = enabled;
+    }
+
+    pub fn hover_preview_audio_enabled(&self) -> bool {
+        self.hover_preview_audio_enabled
+    }
+
+    pub fn set_hover_preview_audio_enabled(&mut self, enabled: bool) {
+        self.hover_preview_audio_enabled = enabled;
+    }
+
+    pub fn video_auto_load_enabled(&self) -> bool {
+        self.video_auto_load_enabled
+    }
+
+    pub fn set_video_auto_load_enabled(&mut self, enabled: bool) {
+        self.video_auto_load_enabled = enabled;
+    }
+
+    pub fn show_ads_enabled(&self) -> bool {
+        self.show_ads_enabled
+    }
+
+    pub fn set_show_ads_enabled(&mut self, enabled: bool) {
+        self.show_ads_enabled = enabled;
+    }
+
+    pub fn home_tab_index(&self) -> usize {
+        self.home_tab_index
+    }
+
+    pub fn set_home_tab_index(&mut self, index: usize) {
+        self.home_tab_index = index.min(HOME_TAB_FOLLOWING);
+    }
+
+    pub fn following_sort_index(&self) -> usize {
+        self.following_sort_index
+    }
+
+    pub fn set_following_sort_index(&mut self, index: usize) {
+        self.following_sort_index = index.min(FOLLOWING_SORT_POPULAR);
+    }
 }
 
 /// 表示言語の選択。インデックスは設定ファイルの保存値と対応する。
@@ -163,17 +325,12 @@ fn set_sized(width: &mut Option<f32>, height: &mut Option<f32>, new_width: f32, 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            reload_interval_secs: DEFAULT_RELOAD_INTERVAL_SECS,
-            periodic_reload_interval_hours: DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS,
+            columns: default_columns(),
+            x: PlatformSettings::default(),
+            bluesky: PlatformSettings::default(),
             appearance_index: 0,
             language_index: default_language_index(),
             font_size_index: default_font_size_index(),
-            hover_preview_enabled: true,
-            hover_preview_audio_enabled: false,
-            video_auto_load_enabled: false,
-            show_ads_enabled: true,
-            home_tab_index: default_home_tab_index(),
-            following_sort_index: FOLLOWING_SORT_LATEST,
             window_width: None,
             window_height: None,
             settings_window_width: None,
@@ -183,22 +340,66 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub fn reload_interval_secs(&self) -> u64 {
-        self.reload_interval_secs
+    /// サービスごとの設定を返す。
+    pub fn platform(&self, service: SnsService) -> &PlatformSettings {
+        match service {
+            SnsService::X => &self.x,
+            SnsService::Bluesky => &self.bluesky,
+        }
     }
 
-    /// 再読み込み間隔を設定する。最低値を下回る場合は最低値に丸める。
-    pub fn set_reload_interval_secs(&mut self, secs: u64) {
-        self.reload_interval_secs = clamp_reload_interval_secs(secs);
+    pub fn platform_mut(&mut self, service: SnsService) -> &mut PlatformSettings {
+        match service {
+            SnsService::X => &mut self.x,
+            SnsService::Bluesky => &mut self.bluesky,
+        }
     }
 
-    pub fn periodic_reload_interval_hours(&self) -> u64 {
-        self.periodic_reload_interval_hours
+    /// 列の定義を返す。
+    pub fn columns(&self) -> &[SnsService] {
+        &self.columns
     }
 
-    /// ページの再読み込み間隔を設定する。範囲外の場合は最低値・最大値に丸める。
-    pub fn set_periodic_reload_interval_hours(&mut self, hours: u64) {
-        self.periodic_reload_interval_hours = clamp_periodic_reload_interval_hours(hours);
+    /// 列を正規化する。空ならX1列、上限を超えた分は捨てる。
+    fn normalize_columns(&mut self) {
+        if self.columns.is_empty() {
+            self.columns = default_columns();
+        }
+        self.columns.truncate(MAX_COLUMNS);
+    }
+
+    /// 列を追加できるか。
+    pub fn can_add_column(&self) -> bool {
+        self.columns.len() < MAX_COLUMNS
+    }
+
+    /// 末尾にXの列を追加する。上限に達している場合は何もしない。
+    pub fn add_column(&mut self) -> bool {
+        if !self.can_add_column() {
+            return false;
+        }
+        self.columns.push(SnsService::X);
+        true
+    }
+
+    /// 指定列のサービスを変更する。変更した場合は true。
+    pub fn set_column_service(&mut self, column_index: usize, service: SnsService) -> bool {
+        match self.columns.get_mut(column_index) {
+            Some(slot) if *slot != service => {
+                *slot = service;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 指定列を削除する。最後の1列は削除できない。
+    pub fn remove_column(&mut self, column_index: usize) -> bool {
+        if self.columns.len() <= 1 || column_index >= self.columns.len() {
+            return false;
+        }
+        self.columns.remove(column_index);
+        true
     }
 
     pub fn appearance_index(&self) -> usize {
@@ -235,54 +436,14 @@ impl Settings {
         self.font_size_index = clamp_index(index);
     }
 
-    pub fn hover_preview_enabled(&self) -> bool {
-        self.hover_preview_enabled
-    }
-
-    pub fn set_hover_preview_enabled(&mut self, enabled: bool) {
-        self.hover_preview_enabled = enabled;
-    }
-
-    pub fn hover_preview_audio_enabled(&self) -> bool {
-        self.hover_preview_audio_enabled
-    }
-
-    pub fn set_hover_preview_audio_enabled(&mut self, enabled: bool) {
-        self.hover_preview_audio_enabled = enabled;
-    }
-
-    pub fn video_auto_load_enabled(&self) -> bool {
-        self.video_auto_load_enabled
-    }
-
-    pub fn set_video_auto_load_enabled(&mut self, enabled: bool) {
-        self.video_auto_load_enabled = enabled;
-    }
-
-    pub fn show_ads_enabled(&self) -> bool {
-        self.show_ads_enabled
-    }
-
-    pub fn set_show_ads_enabled(&mut self, enabled: bool) {
-        self.show_ads_enabled = enabled;
-    }
-
     /// Xのデフォルト表示タブ（0: おすすめ、1: フォロー中）。
     pub fn home_tab_index(&self) -> usize {
-        self.home_tab_index
+        self.x.home_tab_index()
     }
 
-    pub fn set_home_tab_index(&mut self, index: usize) {
-        self.home_tab_index = index.min(HOME_TAB_FOLLOWING);
-    }
-
-    /// フォロー中の並び順（0: 新着、1: 人気）。
+    /// Xのフォロー中の並び順（0: 新着、1: 人気）。
     pub fn following_sort_index(&self) -> usize {
-        self.following_sort_index
-    }
-
-    pub fn set_following_sort_index(&mut self, index: usize) {
-        self.following_sort_index = index.min(FOLLOWING_SORT_POPULAR);
+        self.x.following_sort_index()
     }
 
     /// メインウィンドウのサイズ（幅・高さ）。不正な値や未保存の場合は None。
@@ -323,14 +484,12 @@ impl Settings {
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
-        settings.reload_interval_secs = clamp_reload_interval_secs(settings.reload_interval_secs);
-        settings.periodic_reload_interval_hours =
-            clamp_periodic_reload_interval_hours(settings.periodic_reload_interval_hours);
+        settings.x.normalize();
+        settings.bluesky.normalize();
+        settings.normalize_columns();
         settings.appearance_index = clamp_index(settings.appearance_index);
         settings.language_index = clamp_index(settings.language_index);
         settings.font_size_index = clamp_index(settings.font_size_index);
-        settings.home_tab_index = settings.home_tab_index.min(HOME_TAB_FOLLOWING);
-        settings.following_sort_index = settings.following_sort_index.min(FOLLOWING_SORT_POPULAR);
         if let Some((w, h)) = settings.window_size() {
             settings.window_width = Some(w);
             settings.window_height = Some(h);
@@ -379,20 +538,30 @@ fn config_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    fn x_platform(settings: &Settings) -> &PlatformSettings {
+        settings.platform(SnsService::X)
+    }
+
     #[test]
     fn default_is_30_seconds() {
-        assert_eq!(Settings::default().reload_interval_secs(), 30);
+        assert_eq!(x_platform(&Settings::default()).reload_interval_secs(), 30);
     }
 
     #[test]
     fn interval_is_clamped_to_minimum_10_seconds() {
         let mut settings = Settings::default();
-        settings.set_reload_interval_secs(1);
-        assert_eq!(settings.reload_interval_secs(), 10);
-        settings.set_reload_interval_secs(10);
-        assert_eq!(settings.reload_interval_secs(), 10);
-        settings.set_reload_interval_secs(45);
-        assert_eq!(settings.reload_interval_secs(), 45);
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(1);
+        assert_eq!(x_platform(&settings).reload_interval_secs(), 10);
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(10);
+        assert_eq!(x_platform(&settings).reload_interval_secs(), 10);
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(45);
+        assert_eq!(x_platform(&settings).reload_interval_secs(), 45);
     }
 
     #[test]
@@ -413,13 +582,39 @@ mod tests {
     #[test]
     fn periodic_reload_interval_defaults_to_2_hours_and_clamps() {
         let mut settings = Settings::default();
-        assert_eq!(settings.periodic_reload_interval_hours(), 2);
-        settings.set_periodic_reload_interval_hours(0);
-        assert_eq!(settings.periodic_reload_interval_hours(), 1);
-        settings.set_periodic_reload_interval_hours(99999);
-        assert_eq!(settings.periodic_reload_interval_hours(), 24);
-        settings.set_periodic_reload_interval_hours(12);
-        assert_eq!(settings.periodic_reload_interval_hours(), 12);
+        assert_eq!(
+            settings
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
+            2
+        );
+        settings
+            .platform_mut(SnsService::X)
+            .set_periodic_reload_interval_hours(0);
+        assert_eq!(
+            settings
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
+            1
+        );
+        settings
+            .platform_mut(SnsService::X)
+            .set_periodic_reload_interval_hours(99999);
+        assert_eq!(
+            settings
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
+            24
+        );
+        settings
+            .platform_mut(SnsService::X)
+            .set_periodic_reload_interval_hours(12);
+        assert_eq!(
+            settings
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
+            12
+        );
     }
 
     #[test]
@@ -429,12 +624,16 @@ mod tests {
         std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 999 }")
             .expect("write settings");
         assert_eq!(
-            Settings::load_from(&path).periodic_reload_interval_hours(),
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
             24
         );
         std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 0 }").expect("write settings");
         assert_eq!(
-            Settings::load_from(&path).periodic_reload_interval_hours(),
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .periodic_reload_interval_hours(),
             1
         );
         if let Some(parent) = path.parent() {
@@ -446,9 +645,16 @@ mod tests {
     fn settings_round_trip_through_file() {
         let path = temp_settings_path("roundtrip");
         let mut settings = Settings::default();
-        settings.set_reload_interval_secs(60);
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(60);
         settings.save_to(&path).expect("save settings");
-        assert_eq!(Settings::load_from(&path).reload_interval_secs(), 60);
+        assert_eq!(
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .reload_interval_secs(),
+            60
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -459,7 +665,12 @@ mod tests {
         let path = temp_settings_path("clamp");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
         std::fs::write(&path, "{ \"reload_interval_secs\": 3 }").expect("write settings");
-        assert_eq!(Settings::load_from(&path).reload_interval_secs(), 10);
+        assert_eq!(
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .reload_interval_secs(),
+            10
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -482,10 +693,10 @@ mod tests {
         assert_eq!(settings.appearance_index(), 0);
         assert_eq!(settings.language_index(), 1);
         assert_eq!(settings.font_size_index(), 1);
-        assert!(settings.hover_preview_enabled());
-        assert!(!settings.hover_preview_audio_enabled());
-        assert!(!settings.video_auto_load_enabled());
-        assert!(settings.show_ads_enabled());
+        assert!(x_platform(&settings).hover_preview_enabled());
+        assert!(!x_platform(&settings).hover_preview_audio_enabled());
+        assert!(!x_platform(&settings).video_auto_load_enabled());
+        assert!(x_platform(&settings).show_ads_enabled());
         assert_eq!(settings.home_tab_index(), HOME_TAB_FOLLOWING);
         assert_eq!(settings.following_sort_index(), FOLLOWING_SORT_LATEST);
     }
@@ -517,9 +728,9 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
         std::fs::write(&path, "{ \"reload_interval_secs\": 45 }").expect("write settings");
         let settings = Settings::load_from(&path);
-        assert_eq!(settings.reload_interval_secs(), 45);
+        assert_eq!(settings.platform(SnsService::X).reload_interval_secs(), 45);
         assert_eq!(settings.language_index(), 1);
-        assert!(settings.hover_preview_enabled());
+        assert!(settings.platform(SnsService::X).hover_preview_enabled());
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -543,6 +754,120 @@ mod tests {
         assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
         settings.set_window_size(f32::NAN, 600.0);
         assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
+    }
+
+    #[test]
+    fn columns_default_to_single_x_and_support_add_remove() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.columns(), &[SnsService::X]);
+        assert!(settings.add_column());
+        assert!(settings.set_column_service(1, SnsService::Bluesky));
+        assert_eq!(settings.columns(), &[SnsService::X, SnsService::Bluesky]);
+        assert!(!settings.set_column_service(9, SnsService::X));
+        assert!(settings.remove_column(1));
+        assert_eq!(settings.columns(), &[SnsService::X]);
+        assert!(!settings.remove_column(0));
+    }
+
+    #[test]
+    fn columns_are_capped_and_empty_file_value_becomes_x() {
+        let path = temp_settings_path("columns");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"columns\": [] }").expect("write settings");
+        assert_eq!(Settings::load_from(&path).columns(), &[SnsService::X]);
+        std::fs::write(
+            &path,
+            "{ \"columns\": [\"x\", \"bluesky\", \"x\", \"bluesky\", \"x\"] }",
+        )
+        .expect("write settings");
+        assert_eq!(Settings::load_from(&path).columns().len(), MAX_COLUMNS);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn old_flat_x_keys_load_into_x_and_bluesky_uses_defaults() {
+        let path = temp_settings_path("legacy-x");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(
+            &path,
+            "{ \"reload_interval_secs\": 45, \"home_tab_index\": 0 }",
+        )
+        .expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.platform(SnsService::X).reload_interval_secs(), 45);
+        assert_eq!(
+            settings.platform(SnsService::X).home_tab_index(),
+            HOME_TAB_FOR_YOU
+        );
+        assert_eq!(
+            settings
+                .platform(SnsService::Bluesky)
+                .reload_interval_secs(),
+            DEFAULT_RELOAD_INTERVAL_SECS
+        );
+        assert_eq!(
+            settings.platform(SnsService::Bluesky).home_tab_index(),
+            HOME_TAB_FOLLOWING
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn bluesky_settings_round_trip_independently_of_x() {
+        let path = temp_settings_path("bsky-roundtrip");
+        let mut settings = Settings::default();
+        settings
+            .platform_mut(SnsService::Bluesky)
+            .set_home_tab_index(HOME_TAB_FOR_YOU);
+        settings
+            .platform_mut(SnsService::Bluesky)
+            .set_hover_preview_enabled(false);
+        settings.add_column();
+        settings.set_column_service(1, SnsService::Bluesky);
+        settings.save_to(&path).expect("save settings");
+        let loaded = Settings::load_from(&path);
+        assert_eq!(
+            loaded.platform(SnsService::Bluesky).home_tab_index(),
+            HOME_TAB_FOR_YOU
+        );
+        assert!(!loaded.platform(SnsService::Bluesky).hover_preview_enabled());
+        assert_eq!(
+            loaded.platform(SnsService::X).home_tab_index(),
+            HOME_TAB_FOLLOWING
+        );
+        assert_eq!(loaded.columns(), &[SnsService::X, SnsService::Bluesky]);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn unknown_column_value_does_not_reset_other_settings() {
+        let path = temp_settings_path("columns-unknown");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(
+            &path,
+            "{ \"reload_interval_secs\": 45, \"columns\": [\"x\", \"threads\", null] }",
+        )
+        .expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.platform(SnsService::X).reload_interval_secs(), 45);
+        assert_eq!(
+            settings.columns(),
+            &[SnsService::X, SnsService::X, SnsService::X]
+        );
+        std::fs::write(&path, "{ \"reload_interval_secs\": 45, \"columns\": null }")
+            .expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.platform(SnsService::X).reload_interval_secs(), 45);
+        assert_eq!(settings.columns(), &[SnsService::X]);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     #[test]
