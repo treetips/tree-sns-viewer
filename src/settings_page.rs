@@ -21,7 +21,7 @@ use gpui_kit::{
 use crate::app_view::{AppView, InstallPhase, UpdateState};
 use crate::flowing_light::FlowingLightFrame;
 use crate::i18n::Lang;
-use crate::settings::Settings as AppSettings;
+use crate::settings::{Settings as AppSettings, SnsService};
 use crate::update;
 
 /// 設定ダイアログの左ナビで切り替えるセクション。About は最下段に固定する。
@@ -29,16 +29,18 @@ use crate::update;
 pub enum SettingsSection {
     General,
     XSettings,
+    BlueskySettings,
     About,
 }
 
 impl SettingsSection {
-    pub(crate) const SETTINGS: [Self; 2] = [Self::General, Self::XSettings];
+    pub(crate) const SETTINGS: [Self; 3] = [Self::General, Self::XSettings, Self::BlueskySettings];
 
     fn id(self) -> &'static str {
         match self {
             SettingsSection::General => "settings-nav-general",
             SettingsSection::XSettings => "settings-nav-x",
+            SettingsSection::BlueskySettings => "settings-nav-bluesky",
             SettingsSection::About => "settings-nav-about",
         }
     }
@@ -47,6 +49,7 @@ impl SettingsSection {
         match self {
             SettingsSection::General => lang.pick("基本設定", "Basic"),
             SettingsSection::XSettings => "X",
+            SettingsSection::BlueskySettings => "Bluesky",
             SettingsSection::About => "About",
         }
     }
@@ -55,6 +58,7 @@ impl SettingsSection {
         match self {
             SettingsSection::General => gpui_kit::assets::IconName::Settings2,
             SettingsSection::XSettings => gpui_kit::assets::IconName::AtSign,
+            SettingsSection::BlueskySettings => gpui_kit::assets::IconName::Globe,
             SettingsSection::About => gpui_kit::assets::IconName::Info,
         }
     }
@@ -66,8 +70,12 @@ pub struct SettingsPage {
     app: gpui_kit::WeakEntity<AppView>,
     section: SettingsSection,
     language_select: Entity<SelectState<Vec<SharedString>>>,
-    interval_input: Entity<InputState>,
-    periodic_interval_input: Entity<InputState>,
+    x_interval_input: Entity<InputState>,
+    x_periodic_interval_input: Entity<InputState>,
+    bsky_interval_input: Entity<InputState>,
+    bsky_periodic_interval_input: Entity<InputState>,
+    column_selects: Vec<Entity<SelectState<Vec<SharedString>>>>,
+    column_subscriptions: Vec<Subscription>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -88,6 +96,67 @@ fn language_labels(lang: Lang) -> Vec<SharedString> {
     }
 }
 
+fn column_labels() -> Vec<SharedString> {
+    vec!["X".into(), "Bluesky".into()]
+}
+
+/// 数値入力の変更をサブスクライブする。定期再読み込みかどうかで適用先を切り替える。
+fn subscribe_interval_input(
+    cx: &mut Context<SettingsPage>,
+    window: &mut Window,
+    input: &Entity<InputState>,
+    service: SnsService,
+    periodic: bool,
+) -> Subscription {
+    cx.subscribe_in(
+        input,
+        window,
+        move |this, state, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                if let Ok(value) = state.read(cx).value().parse::<f64>() {
+                    if let Some(view) = this.app.upgrade() {
+                        view.update(cx, |view, cx| {
+                            if periodic {
+                                view.apply_periodic_reload_interval(service, value, cx)
+                            } else {
+                                view.apply_reload_interval(service, value, cx)
+                            }
+                        });
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// 列プルダウンそれぞれの変更を購読する。
+fn subscribe_column_selects_for(
+    selects: &[Entity<SelectState<Vec<SharedString>>>],
+    window: &mut Window,
+    cx: &mut Context<SettingsPage>,
+) -> Vec<Subscription> {
+    selects
+        .iter()
+        .enumerate()
+        .map(|(column_index, select)| {
+            cx.subscribe_in(
+                select,
+                window,
+                move |this, state, event: &SelectEvent<Vec<SharedString>>, window, cx| {
+                    if !matches!(event, SelectEvent::Confirm(_)) {
+                        return;
+                    }
+                    let Some(selected) = state.read(cx).selected_index(cx) else {
+                        return;
+                    };
+                    let service = SnsService::from_index(selected.row);
+                    this.set_column_service(column_index, service, window, cx);
+                },
+            )
+        })
+        .collect()
+}
+
 impl SettingsPage {
     pub fn new(
         window: &mut Window,
@@ -99,8 +168,9 @@ impl SettingsPage {
         // 生成中は AppView の更新中に当たるため、初期値は呼び出し側から受け取る。
         let lang = initial_settings.resolved_lang();
         let language_index = initial_settings.language_index();
-        let interval_secs = initial_settings.reload_interval_secs();
-        let periodic_hours = initial_settings.periodic_reload_interval_hours();
+        let x_platform = initial_settings.platform(SnsService::X).clone();
+        let bsky_platform = initial_settings.platform(SnsService::Bluesky).clone();
+        let initial_columns = initial_settings.columns().to_vec();
 
         let language_select = cx.new(|cx| {
             SelectState::new(
@@ -110,20 +180,44 @@ impl SettingsPage {
                 cx,
             )
         });
-        let interval_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(interval_secs.to_string())
-                .min(crate::settings::MIN_RELOAD_INTERVAL_SECS as f64)
-                .max(3600.0)
-                .step(1.0)
-        });
-        let periodic_interval_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(periodic_hours.to_string())
-                .min(crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64)
-                .max(crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64)
-                .step(1.0)
-        });
+        let make_number_input =
+            |window: &mut Window, cx: &mut Context<Self>, value: u64, min: f64, max: f64| {
+                cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(value.to_string())
+                        .min(min)
+                        .max(max)
+                        .step(1.0)
+                })
+            };
+        let x_interval_input = make_number_input(
+            window,
+            cx,
+            x_platform.reload_interval_secs(),
+            crate::settings::MIN_RELOAD_INTERVAL_SECS as f64,
+            3600.0,
+        );
+        let x_periodic_interval_input = make_number_input(
+            window,
+            cx,
+            x_platform.periodic_reload_interval_hours(),
+            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+        );
+        let bsky_interval_input = make_number_input(
+            window,
+            cx,
+            bsky_platform.reload_interval_secs(),
+            crate::settings::MIN_RELOAD_INTERVAL_SECS as f64,
+            3600.0,
+        );
+        let bsky_periodic_interval_input = make_number_input(
+            window,
+            cx,
+            bsky_platform.periodic_reload_interval_hours(),
+            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+        );
 
         let language_subscription = cx.subscribe_in(
             &language_select,
@@ -138,35 +232,33 @@ impl SettingsPage {
                 this.set_language_index(index.row, window, cx);
             },
         );
-        let interval_subscription = cx.subscribe_in(
-            &interval_input,
+        let x_interval_subscription =
+            subscribe_interval_input(cx, window, &x_interval_input, SnsService::X, false);
+        let x_periodic_subscription =
+            subscribe_interval_input(cx, window, &x_periodic_interval_input, SnsService::X, true);
+        let bsky_interval_subscription =
+            subscribe_interval_input(cx, window, &bsky_interval_input, SnsService::Bluesky, false);
+        let bsky_periodic_subscription = subscribe_interval_input(
+            cx,
             window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Ok(value) = state.read(cx).value().parse::<f64>() {
-                        if let Some(view) = this.app.upgrade() {
-                            view.update(cx, |view, cx| view.apply_reload_interval(value, cx));
-                        }
-                    }
-                }
-            },
+            &bsky_periodic_interval_input,
+            SnsService::Bluesky,
+            true,
         );
-
-        let periodic_interval_subscription = cx.subscribe_in(
-            &periodic_interval_input,
-            window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    if let Ok(value) = state.read(cx).value().parse::<f64>() {
-                        if let Some(view) = this.app.upgrade() {
-                            view.update(cx, |view, cx| {
-                                view.apply_periodic_reload_interval(value, cx)
-                            });
-                        }
-                    }
-                }
-            },
-        );
+        let column_selects: Vec<Entity<SelectState<Vec<SharedString>>>> = initial_columns
+            .iter()
+            .map(|service| {
+                cx.new(|cx| {
+                    SelectState::new(
+                        column_labels(),
+                        Some(IndexPath::new(service.index())),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect();
+        let column_subscriptions = subscribe_column_selects_for(&column_selects, window, cx);
 
         // Escで閉じられるよう、初期フォーカスをルートに置く。入力欄への自動フォーカスは無いため競合しない。
         let focus_handle = cx.focus_handle();
@@ -177,16 +269,103 @@ impl SettingsPage {
             app,
             section: initial_section,
             language_select,
-            interval_input,
-            periodic_interval_input,
+            x_interval_input,
+            x_periodic_interval_input,
+            bsky_interval_input,
+            bsky_periodic_interval_input,
+            column_selects,
+            column_subscriptions,
             _subscriptions: vec![
                 language_subscription,
-                interval_subscription,
-                periodic_interval_subscription,
+                x_interval_subscription,
+                x_periodic_subscription,
+                bsky_interval_subscription,
+                bsky_periodic_subscription,
             ],
         }
     }
 
+    /// 列のプルダウンを作り直す。列の追加・削除・サービス変更のたびに呼ぶ。
+    fn rebuild_column_selects(
+        &mut self,
+        columns: &[SnsService],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.column_selects = columns
+            .iter()
+            .map(|service| {
+                cx.new(|cx| {
+                    SelectState::new(
+                        column_labels(),
+                        Some(IndexPath::new(service.index())),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .collect();
+        self.column_subscriptions = subscribe_column_selects_for(&self.column_selects, window, cx);
+    }
+
+    /// メインウィンドウのコンテキストでAppViewを更新する。列の追加・変更でWebViewを作るときに使う。
+    /// ウィンドウのルートはラッパー型のため、ハンドルを型指定して更新することはできない。
+    fn update_main_view(
+        &self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut AppView, &mut Window, &mut Context<AppView>),
+    ) {
+        let Some(view) = self.app.upgrade() else {
+            return;
+        };
+        let handle = view.read(cx).main_window_handle();
+        if let Err(err) = handle.update(cx, move |_, window, cx| {
+            view.update(cx, |view, cx| update(view, window, cx));
+        }) {
+            eprintln!("Failed to update main window for column change: {err}");
+        }
+    }
+
+    fn set_column_service(
+        &mut self,
+        column_index: usize,
+        service: SnsService,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // WebViewはメインウィンドウの子として作る必要がある。設定ウィンドウで作ると設定画面上に表示されてしまう。
+        self.update_main_view(cx, |view, window, cx| {
+            view.set_column_service(column_index, service, window, cx)
+        });
+        let columns = self
+            .app_settings(cx)
+            .map(|settings| settings.columns().to_vec())
+            .unwrap_or_default();
+        self.rebuild_column_selects(&columns, window, cx);
+        cx.notify();
+    }
+
+    fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_main_view(cx, |view, window, cx| view.add_column(window, cx));
+        let columns = self
+            .app_settings(cx)
+            .map(|settings| settings.columns().to_vec())
+            .unwrap_or_default();
+        self.rebuild_column_selects(&columns, window, cx);
+        cx.notify();
+    }
+
+    fn remove_column(&mut self, column_index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.app.upgrade() {
+            view.update(cx, |view, cx| view.remove_column(column_index, cx));
+        }
+        let columns = self
+            .app_settings(cx)
+            .map(|settings| settings.columns().to_vec())
+            .unwrap_or_default();
+        self.rebuild_column_selects(&columns, window, cx);
+        cx.notify();
+    }
     pub fn select_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
@@ -269,6 +448,7 @@ impl SettingsPage {
         let tile_color = match section {
             SettingsSection::General => cx.theme().primary,
             SettingsSection::XSettings => cx.theme().foreground,
+            SettingsSection::BlueskySettings => cx.theme().primary,
             SettingsSection::About => cx.theme().muted_foreground,
         };
         FlowingLightFrame::with_radius(
@@ -374,6 +554,64 @@ impl SettingsPage {
     fn render_general_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang(cx);
         let settings = self.app_settings(cx).unwrap_or_default();
+        let columns = settings.columns().to_vec();
+        let mut column_control = v_flex().w_full().gap_2();
+        for index in 0..columns.len() {
+            if let Some(select) = self.column_selects.get(index) {
+                let row_label = format!("{} {}", lang.pick("列", "Column"), index + 1);
+                let is_only_column = columns.len() <= 1;
+                column_control = column_control.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().w(px(56.0)).flex_shrink_0().text_sm().child(row_label))
+                        .child(Select::new(select).w(px(180.0)))
+                        .child(
+                            Button::new(format!("remove-column-{index}"))
+                                .ghost()
+                                .small()
+                                .icon(gpui_kit::assets::IconName::Trash)
+                                .tooltip(lang.pick("列を削除", "Remove column"))
+                                .disabled(is_only_column)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_column(index, window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+        column_control = column_control.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    Button::new("add-column")
+                        .ghost()
+                        .small()
+                        .icon(gpui_kit::assets::IconName::Plus)
+                        .tooltip(lang.pick("列を追加", "Add column"))
+                        .disabled(!settings.can_add_column())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_column(window, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(lang.pick_owned(
+                            format!(
+                                "列は最大{}まで追加できます。変更は即時に反映されます。",
+                                crate::settings::MAX_COLUMNS
+                            ),
+                            format!(
+                                "Up to {} columns. Changes apply immediately.",
+                                crate::settings::MAX_COLUMNS
+                            ),
+                        )),
+                ),
+        );
+
         v_flex()
             .gap_2()
             .child(
@@ -440,30 +678,86 @@ impl SettingsPage {
                         None,
                     )),
             )
+            .child(settings_group(cx).child(setting_row(
+                lang.pick("列設定", "Columns"),
+                column_control,
+                None,
+            )))
     }
 
-    fn render_x_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_service_section(
+        &mut self,
+        service: SnsService,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let lang = self.lang(cx);
         let settings = self.app_settings(cx).unwrap_or_default();
-        let hover_on = settings.hover_preview_enabled();
-        v_flex()
-            .gap_2()
-            .child(settings_group(cx).child(setting_row(
-                lang.pick("デフォルト表示タブ", "Default tab"),
+        let platform = settings.platform(service).clone();
+        let hover_on = platform.hover_preview_enabled();
+        let prefix = match service {
+            SnsService::X => "x",
+            SnsService::Bluesky => "bluesky",
+        };
+        let interval_input = match service {
+            SnsService::X => &self.x_interval_input,
+            SnsService::Bluesky => &self.bsky_interval_input,
+        };
+        let periodic_interval_input = match service {
+            SnsService::X => &self.x_periodic_interval_input,
+            SnsService::Bluesky => &self.bsky_periodic_interval_input,
+        };
+        let mut first_group = settings_group(cx).child(setting_row(
+            lang.pick("デフォルト表示タブ", "Default tab"),
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    RadioGroup::horizontal(format!("{prefix}-home-tab"))
+                        .children([
+                            lang.pick("おすすめ", "For you"),
+                            lang.pick("フォロー中", "Following"),
+                        ])
+                        .selected_index(Some(platform.home_tab_index()))
+                        .on_change(cx.listener(move |this, index, _, cx| {
+                            if let Some(view) = this.app.upgrade() {
+                                let index = *index;
+                                view.update(cx, |view, cx| {
+                                    view.set_home_tab_index(service, index, cx)
+                                });
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(lang.pick(
+                            "起動時と設定変更時に適用されます。",
+                            "Applied on launch and when changed in settings.",
+                        )),
+                ),
+            None,
+        ));
+        // フォロー中の並び順はXだけの機能。Blueskyには並び替えメニューが無い。
+        if service == SnsService::X {
+            first_group = first_group.child(setting_row(
+                lang.pick("フォロー中の表示順", "Following sort order"),
                 v_flex()
                     .w_full()
                     .gap_1()
                     .child(
-                        RadioGroup::horizontal("home-tab")
+                        RadioGroup::horizontal(format!("{prefix}-following-sort"))
                             .children([
-                                lang.pick("おすすめ", "For you"),
-                                lang.pick("フォロー中", "Following"),
+                                lang.pick("新着", "Latest"),
+                                lang.pick("人気", "Popular"),
                             ])
-                            .selected_index(Some(settings.home_tab_index()))
-                            .on_change(cx.listener(|this, index, _, cx| {
+                            .selected_index(Some(platform.following_sort_index()))
+                            .on_change(cx.listener(move |this, index, _, cx| {
                                 if let Some(view) = this.app.upgrade() {
                                     let index = *index;
-                                    view.update(cx, |view, cx| view.set_home_tab_index(index, cx));
+                                    view.update(cx, |view, cx| {
+                                        view.set_following_sort_index(service, index, cx)
+                                    });
                                 }
                             })),
                     )
@@ -472,72 +766,44 @@ impl SettingsPage {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(lang.pick(
-                                "起動時と設定変更時に適用されます。",
-                                "Applied on launch and when changed in settings.",
+                                "フォロー中タブの投稿の並び順です。起動時と自動読み込み時に適用されます。",
+                                "The post order in the Following tab. Applied on launch and on each auto reload.",
                             )),
                     ),
                 None,
-            ))
-                    .child(setting_row(
-                        lang.pick("フォロー中の表示順", "Following sort order"),
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                RadioGroup::horizontal("following-sort")
-                                    .children([
-                                        lang.pick("新着", "Latest"),
-                                        lang.pick("人気", "Popular"),
-                                    ])
-                                    .selected_index(Some(settings.following_sort_index()))
-                                    .on_change(cx.listener(|this, index, _, cx| {
-                                        if let Some(view) = this.app.upgrade() {
-                                            let index = *index;
-                                            view.update(cx, |view, cx| {
-                                                view.set_following_sort_index(index, cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(lang.pick(
-                                        "フォロー中タブの投稿の並び順です。起動時と自動読み込み時に適用されます。",
-                                        "The post order in the Following tab. Applied on launch and on each auto reload.",
-                                    )),
-                            ),
-                        None,
-                    ))
-                    .child(setting_row(
-                        lang.pick("広告を表示する", "Show ads"),
-                        v_flex()
-                            .w_full()
-                            .gap_1()
-                            .child(
-                                Switch::new("show-ads")
-                                    .checked(settings.show_ads_enabled())
-                                    .on_change(cx.listener(|this, value, _, cx| {
-                                        if let Some(view) = this.app.upgrade() {
-                                            let enabled = *value;
-                                            view.update(cx, |view, cx| {
-                                                view.set_show_ads_enabled(enabled, cx)
-                                            });
-                                        }
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(lang.pick(
-                                        "オフのとき広告ポストを非表示にします。",
-                                        "When off, promoted posts are hidden.",
-                                    )),
-                            ),
-                        None,
-                    )))
+            ));
+        }
+        first_group = first_group.child(setting_row(
+            lang.pick("広告を表示する", "Show ads"),
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(
+                    Switch::new(format!("{prefix}-show-ads"))
+                        .checked(platform.show_ads_enabled())
+                        .on_change(cx.listener(move |this, value, _, cx| {
+                            if let Some(view) = this.app.upgrade() {
+                                let enabled = *value;
+                                view.update(cx, |view, cx| {
+                                    view.set_show_ads_enabled(service, enabled, cx)
+                                });
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(lang.pick(
+                            "オフのとき広告ポストを非表示にします。",
+                            "When off, promoted posts are hidden.",
+                        )),
+                ),
+            None,
+        ));
+        v_flex()
+            .gap_2()
+            .child(first_group)
             .child(
                 settings_group(cx)
                     .child(setting_row(
@@ -546,13 +812,15 @@ impl SettingsPage {
                             .w_full()
                             .gap_1()
                             .child(
-                                Switch::new("video-auto-load")
-                                    .checked(settings.video_auto_load_enabled())
-                                    .on_change(cx.listener(|this, value, _, cx| {
+                                Switch::new(format!("{prefix}-video-auto-load"))
+                                    .checked(platform.video_auto_load_enabled())
+                                    .on_change(cx.listener(move |this, value, _, cx| {
                                         if let Some(view) = this.app.upgrade() {
                                             let enabled = *value;
                                             view.update(cx, |view, cx| {
-                                                view.set_video_auto_load_enabled(enabled, cx)
+                                                view.set_video_auto_load_enabled(
+                                                    service, enabled, cx,
+                                                )
                                             });
                                         }
                                     })),
@@ -570,18 +838,21 @@ impl SettingsPage {
                     ))
                     .child(setting_row(
                         lang.pick("ホバー時の動画再生", "Video playback on hover"),
-                        Switch::new("hover-preview")
+                        Switch::new(format!("{prefix}-hover-preview"))
                             .checked(hover_on)
-                            .on_change(cx.listener(|this, value, _, cx| {
+                            .on_change(cx.listener(move |this, value, _, cx| {
                                 if let Some(view) = this.app.upgrade() {
                                     let enabled = *value;
                                     view.update(cx, |view, cx| {
-                                        view.set_hover_preview_enabled(enabled, cx)
+                                        view.set_hover_preview_enabled(service, enabled, cx)
                                     });
                                 }
                             })),
                         Some(info_popover(
-                            "hover-preview-info",
+                            match service {
+                                SnsService::X => "hover-preview-info",
+                                SnsService::Bluesky => "bsky-hover-preview-info",
+                            },
                             lang.pick(
                                 "タイムラインの動画にマウスを合わせると自動で再生します。",
                                 "Videos in the timeline play automatically when hovered.",
@@ -590,14 +861,14 @@ impl SettingsPage {
                     ))
                     .child(setting_row(
                         lang.pick("ホバー時に音声を再生", "Play audio on hover"),
-                        Switch::new("hover-preview-audio")
-                            .checked(settings.hover_preview_audio_enabled())
+                        Switch::new(format!("{prefix}-hover-preview-audio"))
+                            .checked(platform.hover_preview_audio_enabled())
                             .disabled(!hover_on)
-                            .on_change(cx.listener(|this, value, _, cx| {
+                            .on_change(cx.listener(move |this, value, _, cx| {
                                 if let Some(view) = this.app.upgrade() {
                                     let enabled = *value;
                                     view.update(cx, |view, cx| {
-                                        view.set_hover_preview_audio_enabled(enabled, cx)
+                                        view.set_hover_preview_audio_enabled(service, enabled, cx)
                                     });
                                 }
                             })),
@@ -610,11 +881,7 @@ impl SettingsPage {
                     v_flex()
                         .w_full()
                         .gap_1()
-                        .child(
-                            div()
-                                .w(px(200.0))
-                                .child(NumberInput::new(&self.interval_input)),
-                        )
+                        .child(div().w(px(200.0)).child(NumberInput::new(interval_input)))
                         .child(
                             div()
                                 .text_xs()
@@ -625,17 +892,21 @@ impl SettingsPage {
                                 )),
                         ),
                     None,
-                )))
+                )),
+            )
             .child(
                 settings_group(cx).child(setting_row(
-                    lang.pick("ページの再読み込み間隔\n（単位は時間）", "Page reload interval\n(Unit: hours)"),
+                    lang.pick(
+                        "ページの再読み込み間隔\n（単位は時間）",
+                        "Page reload interval\n(Unit: hours)",
+                    ),
                     v_flex()
                         .w_full()
                         .gap_1()
                         .child(
                             div()
                                 .w(px(200.0))
-                                .child(NumberInput::new(&self.periodic_interval_input)),
+                                .child(NumberInput::new(periodic_interval_input)),
                         )
                         .child(
                             div()
@@ -647,9 +918,9 @@ impl SettingsPage {
                                 )),
                         ),
                     None,
-                )))
+                )),
+            )
     }
-
     fn render_about_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang(cx);
         let state = self
@@ -715,8 +986,8 @@ impl SettingsPage {
                                             .pt_2()
                                             .text_sm()
                                             .child(lang.pick(
-                                                "X（x.com）のタイムラインを WKWebView で表示し、一定間隔で「N件のポストを表示」を自動的にクリックして再読み込みする macOS 向けビューアーです。GPUI / GPUI Kit と Wry（WKWebView）で構築されています。",
-                                                "A macOS viewer that shows the X (x.com) timeline in WKWebView and automatically clicks \"Show posts\" at a set interval to reload. Built with GPUI / GPUI Kit and Wry (WKWebView).",
+                                                "X（x.com）や Bluesky（bsky.app）のタイムラインを WKWebView で表示し、一定間隔で最新のポストを自動的に読み込む macOS 向けビューアーです。GPUI / GPUI Kit と Wry（WKWebView）で構築されています。",
+                                                "A macOS viewer that shows X (x.com) and Bluesky (bsky.app) timelines in WKWebView and automatically loads new posts at a set interval. Built with GPUI / GPUI Kit and Wry (WKWebView).",
                                             )),
                                     ),
                                 cx,
@@ -871,7 +1142,12 @@ impl Render for SettingsPage {
         }
         let section_content: gpui_kit::AnyElement = match self.section {
             SettingsSection::General => self.render_general_section(cx).into_any_element(),
-            SettingsSection::XSettings => self.render_x_section(cx).into_any_element(),
+            SettingsSection::XSettings => self
+                .render_service_section(SnsService::X, cx)
+                .into_any_element(),
+            SettingsSection::BlueskySettings => self
+                .render_service_section(SnsService::Bluesky, cx)
+                .into_any_element(),
             SettingsSection::About => self.render_about_section(cx).into_any_element(),
         };
         let content: gpui_kit::AnyElement = if self.section == SettingsSection::About {

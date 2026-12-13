@@ -132,6 +132,18 @@ const tabIsSelected = (el) => {
   if (el.getAttribute('aria-selected') === 'true') {
     return true;
   }
+  // data-active 等の汎用属性はタブ文脈でのみ選択中とみなす（誤検出を避けるため）。
+  const inTabContext = !!(
+    el.closest && el.closest('[role="tab"], [data-testid="homeScreenFeedTabs"]')
+  );
+  if (
+    inTabContext &&
+    (el.getAttribute('data-active') === 'true' ||
+      el.getAttribute('data-selected') === 'true' ||
+      el.getAttribute('aria-current') === 'true')
+  ) {
+    return true;
+  }
   const owner = el.closest && el.closest('[aria-selected]');
   return !!owner && owner.getAttribute('aria-selected') === 'true';
 };
@@ -182,7 +194,12 @@ const effectiveScrollTop = () => {
 /// 2. ピルが無く、ホームタイムラインの先頭付近にいる場合はホームアイコンをクリックする。
 ///    表示中のタブのまま最新ポストが再読み込みされる。
 ///    フォロー中タブ自体のクリックは再読み込みではなく並び順メニューを開くため使わない。
-pub fn auto_reload_script() -> String {
+///
+/// サービス別の自動読み込みスクリプト。Blueskyは専用スクリプトを使う。
+pub fn auto_reload_script_for(service: crate::settings::SnsService) -> String {
+    if service == crate::settings::SnsService::Bluesky {
+        return bluesky_auto_reload_script();
+    }
     let mut script = String::from("(() => {\n");
     script.push_str(NORM_HELPERS_JS);
     script.push_str(PILL_DETECT_JS);
@@ -215,16 +232,111 @@ pub fn auto_reload_script() -> String {
     script
 }
 
+/// Bluesky向け自動読み込み。表示中のフィードタブ（フォロー中／みつけよう）をクリックして最新を読み込む。
+/// タブが見つからない場合は Load new posts ボタン、次に先頭でのホームリンクを試す。
+fn bluesky_auto_reload_script() -> String {
+    let mut script = String::from("(() => {\n");
+    script.push_str(NORM_HELPERS_JS);
+    script.push_str(HOME_LINK_JS);
+    script.push_str(TAB_DETECT_JS);
+    script.push_str(SCROLL_TOP_JS);
+    script.push_str(
+        r#"
+  const findLoadLatest = () => {
+    const byLabel = document.querySelector(
+      'button[aria-label="Load new posts"], [aria-label="新しい投稿を読み込む"]'
+    );
+    if (byLabel) {
+      return byLabel;
+    }
+    return Array.from(document.querySelectorAll('button, [role="button"]')).find((el) =>
+      textsOf(el).some(
+        (text) => /^load new posts$/i.test(text) || text === '新しい投稿を読み込む'
+      )
+    );
+  };
+  const clickActiveFeedTab = () => {
+    if (location.pathname !== '/') {
+      return false;
+    }
+    const followingTab = findTabTarget(['フォロー中', 'Following']);
+    const discoverTab = findTabTarget([
+      'みつけよう',
+      'おすすめ',
+      'For you',
+      'Discover',
+      'ディスカバー',
+      "What's hot",
+    ]);
+    const tabs = [followingTab, discoverTab].filter(Boolean);
+    let target = tabs.find((tab) => tabIsSelected(tab)) || null;
+    if (!target && tabs.length > 1) {
+      // 選択状態が属性に出ない場合は、文字の太さの差で選択中を推定する。
+      const weightOf = (el) => {
+        const nodes = [el, el.querySelector && el.querySelector('*')].filter(Boolean);
+        return Math.max(
+          ...nodes.map(
+            (node) => parseInt(window.getComputedStyle(node).fontWeight, 10) || 0
+          )
+        );
+      };
+      const weights = tabs.map(weightOf);
+      const maxWeight = Math.max(...weights);
+      if (maxWeight > Math.min(...weights)) {
+        target = tabs[weights.indexOf(maxWeight)];
+      }
+    }
+    if (!target) {
+      return false;
+    }
+    target.click();
+    return true;
+  };
+  if (clickActiveFeedTab()) {
+    return true;
+  }
+  const pill = findLoadLatest();
+  if (pill) {
+    pill.click();
+    return true;
+  }
+  if (location.pathname !== '/') {
+    return false;
+  }
+  if (effectiveScrollTop() > 8) {
+    return false;
+  }
+  const homeLink =
+    findHomeLink() ||
+    Array.from(document.querySelectorAll('a')).find(
+      (anchor) => anchor.pathname === '/' && anchor.closest('nav')
+    );
+  if (!homeLink) {
+    return false;
+  }
+  homeLink.click();
+  return true;
+})()
+"#,
+    );
+    script
+}
 /// 長時間の表示で蓄積した表示データを破棄するための再読み込み JavaScript。
 ///
 /// 先頭判定は自動読み込みと同じ基準を使い、先頭付近でのみ再読み込みする。
 /// スクロール途中に再読み込みすると閲覧位置を奪ってしまうため。
-pub fn periodic_reload_script() -> String {
+/// サービス別の定期再読み込みスクリプト。ホームのパスだけがサービスで異なる。
+pub fn periodic_reload_script_for(service: crate::settings::SnsService) -> String {
+    let home_guard = if service == crate::settings::SnsService::Bluesky {
+        "location.pathname !== '/'"
+    } else {
+        "location.pathname !== '/home' && location.pathname !== '/'"
+    };
     let mut script = String::from("(() => {\n");
     script.push_str(SCROLL_TOP_JS);
     script.push_str(
         r#"
-  if (location.pathname !== '/home' && location.pathname !== '/') {
+  if (__HOME_GUARD__) {
     return false;
   }
   if (effectiveScrollTop() > 8) {
@@ -248,18 +360,37 @@ pub fn periodic_reload_script() -> String {
 })()
 "#,
     );
-    script
+    script.replace("__HOME_GUARD__", home_guard)
 }
 
 /// デフォルト表示タブを選択する JavaScript。
 ///
 /// ホームタイムライン上部のタブ（おすすめ／フォロー中）から、指定したタブをクリックする。
 /// すでに選択中の場合は何もしない。ホーム以外のページでは何もしない。
-pub fn select_home_tab_script(tab_index: usize) -> String {
-    let labels: Vec<&str> = if tab_index == crate::settings::HOME_TAB_FOR_YOU {
-        vec!["おすすめ", "For you"]
+/// サービス別のデフォルト表示タブ選択。BlueskyのおすすめはDiscoverラベルも候補にする。
+pub fn select_home_tab_script_for(
+    service: crate::settings::SnsService,
+    tab_index: usize,
+) -> String {
+    use crate::settings::SnsService;
+    let labels: Vec<&str> = match (service, tab_index == crate::settings::HOME_TAB_FOR_YOU) {
+        (SnsService::Bluesky, true) => {
+            vec![
+                "みつけよう",
+                "おすすめ",
+                "For you",
+                "Discover",
+                "ディスカバー",
+                "What's hot",
+            ]
+        }
+        (_, true) => vec!["おすすめ", "For you"],
+        _ => vec!["フォロー中", "Following"],
+    };
+    let home_guard = if service == SnsService::Bluesky {
+        "location.pathname !== '/'"
     } else {
-        vec!["フォロー中", "Following"]
+        "location.pathname !== '/home' && location.pathname !== '/'"
     };
     let labels_js = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
     let mut script = String::from("(() => {\n");
@@ -267,7 +398,7 @@ pub fn select_home_tab_script(tab_index: usize) -> String {
     script.push_str(TAB_DETECT_JS);
     script.push_str(&format!(
         r#"
-  if (location.pathname !== '/home' && location.pathname !== '/') {{
+  if (__HOME_GUARD__) {{
     return false;
   }}
   const target = findTabTarget({labels_js});
@@ -282,8 +413,9 @@ pub fn select_home_tab_script(tab_index: usize) -> String {
 }})()
 "#
     ));
-    script
+    script.replace("__HOME_GUARD__", home_guard)
 }
+
 /// 広告ポストの表示・非表示を設定する JavaScript。
 ///
 /// 広告の検出は複数の手がかりを使う（プロモーション／Promoted のラベル要素、
@@ -314,7 +446,7 @@ pub fn ads_script(show_ads: bool) -> String {
   }};
   const scan = () => {{
     const config = window.__snsAdsConfig || {{ showAds: true }};
-    document.querySelectorAll('article').forEach((article) => {{
+    document.querySelectorAll('article, [data-testid^="postThreadItem"]').forEach((article) => {{
       if (!config.showAds && isAd(article)) {{
         if (article.style.display !== 'none') {{
           article.style.display = 'none';
@@ -451,7 +583,7 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       }}
       if (
         node.tagName === 'ARTICLE' ||
-        (node.getAttribute && node.getAttribute('data-testid') === 'tweet')
+        (node.getAttribute && (node.getAttribute('data-testid') === 'tweet' || (node.getAttribute('data-testid') || '').startsWith('postThreadItem')))
       ) {{
         break;
       }}
@@ -541,17 +673,23 @@ mod tests {
 
     #[test]
     fn script_clicks_new_posts_element() {
-        assert!(auto_reload_script().contains("件のポストを表示"));
-        assert!(auto_reload_script().contains("件のポストがあります"));
-        assert!(auto_reload_script().contains(".click()"));
-        assert!(auto_reload_script().contains("AppTabBar_Home_Link"));
-        assert!(auto_reload_script().contains("findHomeLink"));
-        assert!(auto_reload_script().contains("effectiveScrollTop"));
+        assert!(auto_reload_script_for(crate::settings::SnsService::X).contains("件のポストを表示"));
+        assert!(
+            auto_reload_script_for(crate::settings::SnsService::X).contains("件のポストがあります")
+        );
+        assert!(auto_reload_script_for(crate::settings::SnsService::X).contains(".click()"));
+        assert!(
+            auto_reload_script_for(crate::settings::SnsService::X).contains("AppTabBar_Home_Link")
+        );
+        assert!(auto_reload_script_for(crate::settings::SnsService::X).contains("findHomeLink"));
+        assert!(
+            auto_reload_script_for(crate::settings::SnsService::X).contains("effectiveScrollTop")
+        );
     }
 
     #[test]
     fn periodic_reload_script_guards_scroll_position() {
-        let script = periodic_reload_script();
+        let script = periodic_reload_script_for(crate::settings::SnsService::X);
         let guard = script
             .find("effectiveScrollTop() > 8")
             .expect("scroll guard");
@@ -563,11 +701,17 @@ mod tests {
 
     #[test]
     fn select_home_tab_script_matches_labels() {
-        let following = select_home_tab_script(crate::settings::HOME_TAB_FOLLOWING);
+        let following = select_home_tab_script_for(
+            crate::settings::SnsService::X,
+            crate::settings::HOME_TAB_FOLLOWING,
+        );
         assert!(following.contains("フォロー中"));
         assert!(following.contains("Following"));
         assert!(following.contains("aria-selected"));
-        let for_you = select_home_tab_script(crate::settings::HOME_TAB_FOR_YOU);
+        let for_you = select_home_tab_script_for(
+            crate::settings::SnsService::X,
+            crate::settings::HOME_TAB_FOR_YOU,
+        );
         assert!(for_you.contains("おすすめ"));
         assert!(for_you.contains("For you"));
     }
@@ -593,6 +737,30 @@ mod tests {
         let popular = select_following_sort_script(crate::settings::FOLLOWING_SORT_POPULAR);
         assert!(popular.contains("人気"));
         assert!(popular.contains("Popular"));
+    }
+
+    #[test]
+    fn bluesky_scripts_match_bluesky_labels() {
+        use crate::settings::SnsService;
+        let auto = auto_reload_script_for(SnsService::Bluesky);
+        assert!(auto.contains("Load new posts"));
+        assert!(auto.contains("みつけよう"));
+        assert!(auto.contains("フォロー中"));
+        assert!(auto.contains("clickActiveFeedTab"));
+        assert!(auto.contains("findTabTarget"));
+        assert!(auto.contains("effectiveScrollTop() > 8"));
+        let periodic = periodic_reload_script_for(SnsService::Bluesky);
+        assert!(periodic.contains("location.pathname !== '/'"));
+        assert!(!periodic.contains("__HOME_GUARD__"));
+        assert!(!periodic.contains("/home"));
+        let following =
+            select_home_tab_script_for(SnsService::Bluesky, crate::settings::HOME_TAB_FOLLOWING);
+        assert!(following.contains("Following"));
+        let discover =
+            select_home_tab_script_for(SnsService::Bluesky, crate::settings::HOME_TAB_FOR_YOU);
+        assert!(discover.contains("Discover"));
+        assert!(discover.contains("みつけよう"));
+        assert!(!discover.contains("__HOME_GUARD__"));
     }
 
     #[test]

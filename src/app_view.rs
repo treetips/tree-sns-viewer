@@ -16,16 +16,13 @@ use gpui_kit::{
 use gpui_webview::WebView;
 
 use crate::auto_reload::{
-    ads_script, auto_reload_script, periodic_reload_script, select_following_sort_script,
-    select_home_tab_script, video_script,
+    ads_script, auto_reload_script_for, periodic_reload_script_for, select_following_sort_script,
+    select_home_tab_script_for, video_script,
 };
 use crate::i18n::Lang;
-use crate::settings::{font_size_px, Settings as AppSettings};
+use crate::settings::{font_size_px, Settings as AppSettings, SnsService};
 use crate::settings_page::{SettingsPage, SettingsSection};
 use crate::update::{self, UpdateInfo};
-
-/// X のホームタイムラインの URL。
-const HOME_URL: &str = "https://x.com/home";
 
 /// 外観モードと文字サイズを現在の設定でテーマへ反映する。
 pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
@@ -77,20 +74,31 @@ impl UpdateState {
     }
 }
 
+/// 列1件分の状態。サービスごとにWebViewと読み込み時刻を持つ。
+struct ColumnPane {
+    /// 列を削除・追加しても変わらない安定したID。読み込み完了通知は位置ではなくIDで受ける。
+    id: u64,
+    service: SnsService,
+    webview: Entity<WebView>,
+    page_loaded_at: Instant,
+    periodic_reload_requested_at: Option<Instant>,
+    last_auto_reload_at: Instant,
+}
+
 pub struct AppView {
     focus_handle: FocusHandle,
-    webview: Entity<WebView>,
+    columns: Vec<ColumnPane>,
+    next_column_id: u64,
     settings: AppSettings,
     settings_page: Option<Entity<SettingsPage>>,
     settings_window: Option<AnyWindowHandle>,
     settings_handle_slot: Option<std::rc::Rc<std::cell::RefCell<Option<AnyWindowHandle>>>>,
+    main_window: AnyWindowHandle,
     settings_page_slot: Option<std::rc::Rc<std::cell::RefCell<Option<Entity<SettingsPage>>>>>,
     update_state: UpdateState,
     update_pill_dismissed: bool,
     pub(crate) install_dialog_open: bool,
     _subscriptions: Vec<Subscription>,
-    page_loaded_at: Instant,
-    periodic_reload_requested_at: Option<Instant>,
     _auto_reload_task: Option<Task<()>>,
     _update_task: Option<Task<()>>,
     _pill_task: Option<Task<()>>,
@@ -100,11 +108,63 @@ pub struct AppView {
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = AppSettings::load();
+        let column_services = settings.columns().to_vec();
 
+        let mut columns = Vec::new();
+        for (index, service) in column_services.iter().enumerate() {
+            let service = *service;
+            let column_id = index as u64;
+            let webview = Self::build_webview(window, cx, service, column_id);
+            columns.push(ColumnPane {
+                id: column_id,
+                service,
+                webview,
+                page_loaded_at: Instant::now(),
+                periodic_reload_requested_at: None,
+                last_auto_reload_at: Instant::now(),
+            });
+        }
+        crate::context_menu::install();
+
+        let next_column_id = columns.len() as u64;
+        let mut view = Self {
+            focus_handle: cx.focus_handle(),
+            columns,
+            next_column_id,
+            settings,
+            settings_page: None,
+            settings_window: None,
+            settings_handle_slot: None,
+            settings_page_slot: None,
+            main_window: window.window_handle(),
+            update_state: UpdateState::Idle,
+            update_pill_dismissed: false,
+            _subscriptions: Vec::new(),
+            install_dialog_open: false,
+            _auto_reload_task: None,
+            _update_task: None,
+            _pill_task: None,
+            _window_save_task: None,
+        };
+        apply_appearance(&view.settings, cx);
+        view.apply_webview_theme(cx);
+        view.start_auto_reload(cx);
+        update::cleanup_backups();
+        view.check_for_updates(cx);
+        view
+    }
+
+    /// 列1件分のWebViewを作る。読み込み完了は列のIDで通知する。
+    fn build_webview(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        service: SnsService,
+        column_id: u64,
+    ) -> Entity<WebView> {
         let weak_for_handler = cx.weak_entity();
         let async_for_handler = cx.to_async();
         let mut builder = wry::WebViewBuilder::new()
-            .with_url(HOME_URL)
+            .with_url(service.home_url())
             .with_navigation_handler(|url| {
                 url.starts_with("https://") || url.starts_with("http://")
             })
@@ -125,7 +185,7 @@ impl AppView {
                     async_cx
                         .spawn(async move |cx| {
                             if let Some(view) = weak.upgrade() {
-                                view.update(cx, |view, cx| view.on_page_loaded(cx));
+                                view.update(cx, |view, cx| view.on_page_loaded(column_id, cx));
                             }
                         })
                         .detach();
@@ -135,44 +195,19 @@ impl AppView {
         {
             builder = builder.with_devtools(true);
         }
-
-        let webview =
-            cx.new(|cx| WebView::build(builder, window, cx).expect("Failed to create WebView"));
-        crate::context_menu::install();
-
-        let mut view = Self {
-            focus_handle: cx.focus_handle(),
-            webview,
-            settings,
-            settings_page: None,
-            settings_window: None,
-            settings_handle_slot: None,
-            settings_page_slot: None,
-            update_state: UpdateState::Idle,
-            update_pill_dismissed: false,
-            _subscriptions: Vec::new(),
-            page_loaded_at: Instant::now(),
-            periodic_reload_requested_at: None,
-            install_dialog_open: false,
-            _auto_reload_task: None,
-            _update_task: None,
-            _pill_task: None,
-            _window_save_task: None,
-        };
-        apply_appearance(&view.settings, cx);
-        view.apply_webview_theme(cx);
-        view.start_auto_reload(cx);
-        update::cleanup_backups();
-        view.check_for_updates(cx);
-        view
+        cx.new(|cx| WebView::build(builder, window, cx).expect("Failed to create WebView"))
     }
-
     pub(crate) fn lang(&self) -> Lang {
         self.settings.resolved_lang()
     }
 
     pub(crate) fn app_settings(&self) -> &AppSettings {
         &self.settings
+    }
+
+    /// メインウィンドウのハンドル。新規WebViewは必ずメインウィンドウの子として作る必要があるため、設定画面から列を変更するときに使う。
+    pub(crate) fn main_window_handle(&self) -> AnyWindowHandle {
+        self.main_window
     }
 
     pub(crate) fn update_state_clone(&self) -> UpdateState {
@@ -244,32 +279,64 @@ impl AppView {
         } else {
             wry::Theme::Light
         };
-        let webview = self.webview.clone();
-        webview.update(cx, |view, _| {
-            let _ = view.set_theme(theme);
-        });
+        for pane in &self.columns {
+            let webview = pane.webview.clone();
+            webview.update(cx, |view, _| {
+                let _ = view.set_theme(theme);
+            });
+        }
     }
 
-    fn evaluate(&self, cx: &mut App, script: &str) {
+    fn evaluate_on(&self, cx: &mut App, column_index: usize, script: &str) {
+        let Some(pane) = self.columns.get(column_index) else {
+            return;
+        };
         let script = script.to_string();
-        let webview = self.webview.clone();
+        let webview = pane.webview.clone();
         webview.update(cx, |view, _| {
             let _ = view.raw().evaluate_script(&script);
         });
     }
 
-    fn apply_video_script(&self, cx: &mut App) {
-        self.evaluate(
+    fn panes_of(&self, service: SnsService) -> Vec<usize> {
+        self.columns
+            .iter()
+            .enumerate()
+            .filter(|(_, pane)| pane.service == service)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn apply_video_script(&self, cx: &mut App, column_index: usize) {
+        let Some(pane) = self.columns.get(column_index) else {
+            return;
+        };
+        let platform = self.settings.platform(pane.service);
+        self.evaluate_on(
             cx,
+            column_index,
             &video_script(
-                self.settings.video_auto_load_enabled(),
-                self.settings.hover_preview_enabled(),
-                self.settings.hover_preview_audio_enabled(),
+                platform.video_auto_load_enabled(),
+                platform.hover_preview_enabled(),
+                platform.hover_preview_audio_enabled(),
             ),
         );
     }
 
+    fn apply_video_script_for_service(&self, cx: &mut App, service: SnsService) {
+        for index in self.panes_of(service) {
+            self.apply_video_script(cx, index);
+        }
+    }
+
     fn evaluate_dom_health(&self, cx: &mut App) {
+        let Some(column_index) = self
+            .columns
+            .iter()
+            .position(|pane| pane.service == SnsService::X)
+        else {
+            return;
+        };
         let script = crate::dom_health::health_script(
             self.settings.home_tab_index(),
             self.settings.following_sort_index(),
@@ -278,7 +345,7 @@ impl AppView {
             .ok()
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| crate::dom_health::DEFAULT_HEALTH_OUTPUT.to_string());
-        let webview = self.webview.clone();
+        let webview = self.columns[column_index].webview.clone();
         webview.update(cx, |view, _| {
             let _ = view
                 .raw()
@@ -304,30 +371,71 @@ impl AppView {
         });
     }
 
-    fn apply_home_tab_script(&self, cx: &mut App) {
-        self.evaluate(cx, &select_home_tab_script(self.settings.home_tab_index()));
+    fn column_index_by_id(&self, column_id: u64) -> Option<usize> {
+        self.columns.iter().position(|pane| pane.id == column_id)
     }
 
-    fn apply_ads_script(&self, cx: &mut App) {
-        self.evaluate(cx, &ads_script(self.settings.show_ads_enabled()));
+    fn apply_home_tab_script_by_id(&self, cx: &mut App, column_id: u64) {
+        if let Some(column_index) = self.column_index_by_id(column_id) {
+            self.apply_home_tab_script(cx, column_index);
+        }
     }
 
-    fn apply_following_sort(&self, cx: &mut App) {
-        self.evaluate(
+    fn apply_home_tab_script(&self, cx: &mut App, column_index: usize) {
+        let Some(pane) = self.columns.get(column_index) else {
+            return;
+        };
+        let platform = self.settings.platform(pane.service);
+        self.evaluate_on(
             cx,
+            column_index,
+            &select_home_tab_script_for(pane.service, platform.home_tab_index()),
+        );
+    }
+
+    fn apply_home_tab_for_service(&self, cx: &mut App, service: SnsService) {
+        for index in self.panes_of(service) {
+            self.apply_home_tab_script(cx, index);
+        }
+    }
+
+    fn apply_ads_script(&self, cx: &mut App, column_index: usize) {
+        let Some(pane) = self.columns.get(column_index) else {
+            return;
+        };
+        let show_ads = self.settings.platform(pane.service).show_ads_enabled();
+        self.evaluate_on(cx, column_index, &ads_script(show_ads));
+    }
+
+    fn apply_ads_for_service(&self, cx: &mut App, service: SnsService) {
+        for index in self.panes_of(service) {
+            self.apply_ads_script(cx, index);
+        }
+    }
+
+    fn apply_following_sort(&self, cx: &mut App, column_index: usize) {
+        self.evaluate_on(
+            cx,
+            column_index,
             &select_following_sort_script(self.settings.following_sort_index()),
         );
     }
 
     /// 並び順を適用し、メニューの描画待ちで数回再試行する。
-    fn apply_following_sort_with_retries(&self, cx: &mut Context<Self>) {
-        self.apply_following_sort(cx);
+    fn apply_following_sort_with_retries(&self, cx: &mut Context<Self>, column_id: u64) {
+        if let Some(column_index) = self.column_index_by_id(column_id) {
+            self.apply_following_sort(cx, column_index);
+        }
         cx.spawn(async move |this, cx| {
             for delay_ms in [600, 1800] {
                 cx.background_executor()
                     .timer(Duration::from_millis(delay_ms))
                     .await;
-                let _ = this.update(cx, |view, cx| view.apply_following_sort(cx));
+                let _ = this.update(cx, |view, cx| {
+                    if let Some(column_index) = view.column_index_by_id(column_id) {
+                        view.apply_following_sort(cx, column_index);
+                    }
+                });
             }
         })
         .detach();
@@ -335,13 +443,18 @@ impl AppView {
 
     /// ページ読み込み完了時に動画制御とデフォルト表示タブを適用する。
     /// タブは読み込み完了直後にはまだ描画されていないことがあるため、少し遅れて再試行する。
-    fn on_page_loaded(&mut self, cx: &mut Context<Self>) {
-        self.page_loaded_at = Instant::now();
-        self.periodic_reload_requested_at = None;
-        self.apply_video_script(cx);
-        self.apply_ads_script(cx);
-        self.apply_home_tab_script(cx);
-        if std::env::var_os(crate::dom_health::HEALTH_CHECK_ENV).is_some()
+    fn on_page_loaded(&mut self, column_id: u64, cx: &mut Context<Self>) {
+        let Some(column_index) = self.column_index_by_id(column_id) else {
+            return;
+        };
+        let service = self.columns[column_index].service;
+        self.columns[column_index].page_loaded_at = Instant::now();
+        self.columns[column_index].periodic_reload_requested_at = None;
+        self.apply_video_script(cx, column_index);
+        self.apply_ads_script(cx, column_index);
+        self.apply_home_tab_script(cx, column_index);
+        if service == SnsService::X
+            && std::env::var_os(crate::dom_health::HEALTH_CHECK_ENV).is_some()
             && crate::dom_health::mark_health_ran()
         {
             cx.spawn(async move |this, cx| {
@@ -357,54 +470,98 @@ impl AppView {
                 cx.background_executor()
                     .timer(Duration::from_millis(delay_ms))
                     .await;
-                let _ = this.update(cx, |view, cx| view.apply_home_tab_script(cx));
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_home_tab_script_by_id(cx, column_id)
+                });
             }
         })
         .detach();
     }
 
-    /// 設定した間隔で「N件のポストを表示」を自動クリックするタスクを開始する。
+    /// 設定した間隔で最新ポストを自動読み込みするタスクを開始する。
+    /// 列ごとに経過時間を判定するため、巡回は全列の最小間隔で行う。
     fn start_auto_reload(&mut self, cx: &mut Context<Self>) {
-        let interval = Duration::from_secs(self.settings.reload_interval_secs());
+        let tick = self
+            .columns
+            .iter()
+            .map(|pane| {
+                Duration::from_secs(self.settings.platform(pane.service).reload_interval_secs())
+            })
+            .min()
+            .unwrap_or_else(|| Duration::from_secs(crate::settings::DEFAULT_RELOAD_INTERVAL_SECS));
         self._auto_reload_task = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(interval).await;
+            cx.background_executor().timer(tick).await;
             let _ = this.update(cx, |view, cx| {
-                // 表示中のタブは自動読み込みでは切り替えない。手動で切り替えたタブを設定値へ戻さないため。タブの適用は起動時と設定変更時に行う。
-                view.apply_following_sort_with_retries(cx);
-                view.evaluate(cx, &auto_reload_script());
-                // 定期リロードは最後に評価する。先に評価すると後続の自動読み込みがホームリンクをクリックし、フルリロードを打ち消す可能性があるため。
-                // 読み込み完了までタイマーが進まないため、依頼から一定時間は再評価しない。再読み込みのループを防ぐ。
-                let periodic_after =
-                    Duration::from_secs(view.settings.periodic_reload_interval_hours() * 60 * 60);
-                let reload_pending = view
-                    .periodic_reload_requested_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(300));
-                if view.page_loaded_at.elapsed() >= periodic_after && !reload_pending {
-                    view.periodic_reload_requested_at = Some(Instant::now());
-                    view.evaluate(cx, &periodic_reload_script());
+                for column_index in 0..view.columns.len() {
+                    // 表示中のタブは自動読み込みでは切り替えない。タブの適用は起動時と設定変更時に行う。
+                    let service = view.columns[column_index].service;
+                    let platform = view.settings.platform(service).clone();
+                    if view.columns[column_index].last_auto_reload_at.elapsed()
+                        < Duration::from_secs(platform.reload_interval_secs())
+                    {
+                        continue;
+                    }
+                    view.columns[column_index].last_auto_reload_at = Instant::now();
+                    if service == SnsService::X {
+                        let pane_id = view.columns[column_index].id;
+                        view.apply_following_sort_with_retries(cx, pane_id);
+                    }
+                    view.evaluate_on(cx, column_index, &auto_reload_script_for(service));
+                    // 定期リロードは最後に評価する。先に評価するとフルリロードを打ち消す可能性があるため。
+                    let periodic_after =
+                        Duration::from_secs(platform.periodic_reload_interval_hours() * 60 * 60);
+                    let reload_pending = view.columns[column_index]
+                        .periodic_reload_requested_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_secs(300));
+                    if view.columns[column_index].page_loaded_at.elapsed() >= periodic_after
+                        && !reload_pending
+                    {
+                        view.columns[column_index].periodic_reload_requested_at =
+                            Some(Instant::now());
+                        view.evaluate_on(cx, column_index, &periodic_reload_script_for(service));
+                    }
                 }
             });
         }));
     }
 
-    pub(crate) fn apply_reload_interval(&mut self, value: f64, cx: &mut Context<Self>) {
+    pub(crate) fn apply_reload_interval(
+        &mut self,
+        service: SnsService,
+        value: f64,
+        cx: &mut Context<Self>,
+    ) {
         let secs = value.max(0.0).round() as u64;
-        if secs == self.settings.reload_interval_secs() {
+        if secs == self.settings.platform(service).reload_interval_secs() {
             return;
         }
-        self.settings.set_reload_interval_secs(secs);
+        self.settings
+            .platform_mut(service)
+            .set_reload_interval_secs(secs);
         self.save_settings();
         self.start_auto_reload(cx);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn apply_periodic_reload_interval(&mut self, value: f64, cx: &mut Context<Self>) {
+    pub(crate) fn apply_periodic_reload_interval(
+        &mut self,
+        service: SnsService,
+        value: f64,
+        cx: &mut Context<Self>,
+    ) {
         let hours = value.max(0.0).round() as u64;
-        if hours == self.settings.periodic_reload_interval_hours() {
+        if hours
+            == self
+                .settings
+                .platform(service)
+                .periodic_reload_interval_hours()
+        {
             return;
         }
-        self.settings.set_periodic_reload_interval_hours(hours);
+        self.settings
+            .platform_mut(service)
+            .set_periodic_reload_interval_hours(hours);
         self.save_settings();
         cx.notify();
         self.notify_settings_page(cx);
@@ -443,85 +600,197 @@ impl AppView {
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_hover_preview_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled == self.settings.hover_preview_enabled() {
+    pub(crate) fn set_hover_preview_enabled(
+        &mut self,
+        service: SnsService,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled == self.settings.platform(service).hover_preview_enabled() {
             return;
         }
-        self.settings.set_hover_preview_enabled(enabled);
+        self.settings
+            .platform_mut(service)
+            .set_hover_preview_enabled(enabled);
         self.save_settings();
-        self.apply_video_script(cx);
+        self.apply_video_script_for_service(cx, service);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
     pub(crate) fn set_hover_preview_audio_enabled(
         &mut self,
+        service: SnsService,
         enabled: bool,
         cx: &mut Context<Self>,
     ) {
-        if enabled == self.settings.hover_preview_audio_enabled() {
+        if enabled
+            == self
+                .settings
+                .platform(service)
+                .hover_preview_audio_enabled()
+        {
             return;
         }
-        self.settings.set_hover_preview_audio_enabled(enabled);
+        self.settings
+            .platform_mut(service)
+            .set_hover_preview_audio_enabled(enabled);
         self.save_settings();
-        self.apply_video_script(cx);
+        self.apply_video_script_for_service(cx, service);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_video_auto_load_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled == self.settings.video_auto_load_enabled() {
+    pub(crate) fn set_video_auto_load_enabled(
+        &mut self,
+        service: SnsService,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled == self.settings.platform(service).video_auto_load_enabled() {
             return;
         }
-        self.settings.set_video_auto_load_enabled(enabled);
+        self.settings
+            .platform_mut(service)
+            .set_video_auto_load_enabled(enabled);
         self.save_settings();
-        self.apply_video_script(cx);
+        self.apply_video_script_for_service(cx, service);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_home_tab_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == self.settings.home_tab_index() {
+    pub(crate) fn set_home_tab_index(
+        &mut self,
+        service: SnsService,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if index == self.settings.platform(service).home_tab_index() {
             return;
         }
-        self.settings.set_home_tab_index(index);
+        self.settings
+            .platform_mut(service)
+            .set_home_tab_index(index);
         self.save_settings();
-        self.apply_home_tab_script(cx);
+        self.apply_home_tab_for_service(cx, service);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_show_ads_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if enabled == self.settings.show_ads_enabled() {
+    pub(crate) fn set_show_ads_enabled(
+        &mut self,
+        service: SnsService,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if enabled == self.settings.platform(service).show_ads_enabled() {
             return;
         }
-        self.settings.set_show_ads_enabled(enabled);
+        self.settings
+            .platform_mut(service)
+            .set_show_ads_enabled(enabled);
         self.save_settings();
-        self.apply_ads_script(cx);
+        self.apply_ads_for_service(cx, service);
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_following_sort_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == self.settings.following_sort_index() {
+    pub(crate) fn set_following_sort_index(
+        &mut self,
+        service: SnsService,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if index == self.settings.platform(service).following_sort_index() {
             return;
         }
-        self.settings.set_following_sort_index(index);
+        self.settings
+            .platform_mut(service)
+            .set_following_sort_index(index);
         self.save_settings();
-        self.apply_following_sort_with_retries(cx);
+        for column_index in self.panes_of(service) {
+            let pane_id = self.columns[column_index].id;
+            self.apply_following_sort_with_retries(cx, pane_id);
+        }
         cx.notify();
         self.notify_settings_page(cx);
     }
 
-    fn set_webview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let webview = self.webview.clone();
-        webview.update(cx, |view, _| {
-            if visible {
-                view.show();
-            } else {
-                view.hide();
-            }
+    /// 列の末尾にXの列を追加する。
+    pub(crate) fn add_column(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.add_column() {
+            return;
+        }
+        let service = SnsService::X;
+        let column_id = self.next_column_id;
+        self.next_column_id += 1;
+        let webview = Self::build_webview(window, cx, service, column_id);
+        self.columns.push(ColumnPane {
+            id: column_id,
+            service,
+            webview,
+            page_loaded_at: Instant::now(),
+            periodic_reload_requested_at: None,
+            last_auto_reload_at: Instant::now(),
         });
+        self.apply_webview_theme(cx);
+        self.save_settings();
+        self.start_auto_reload(cx);
+        cx.notify();
+        self.notify_settings_page(cx);
+    }
+
+    /// 指定列のサービスを変更し、WebViewを作り直す。
+    pub(crate) fn set_column_service(
+        &mut self,
+        column_index: usize,
+        service: SnsService,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.set_column_service(column_index, service) {
+            return;
+        }
+        let column_id = self.next_column_id;
+        self.next_column_id += 1;
+        let webview = Self::build_webview(window, cx, service, column_id);
+        self.columns[column_index] = ColumnPane {
+            id: column_id,
+            service,
+            webview,
+            page_loaded_at: Instant::now(),
+            periodic_reload_requested_at: None,
+            last_auto_reload_at: Instant::now(),
+        };
+        self.apply_webview_theme(cx);
+        self.save_settings();
+        self.start_auto_reload(cx);
+        cx.notify();
+        self.notify_settings_page(cx);
+    }
+
+    /// 指定列を削除する。
+    pub(crate) fn remove_column(&mut self, column_index: usize, cx: &mut Context<Self>) {
+        if !self.settings.remove_column(column_index) {
+            return;
+        }
+        self.columns.remove(column_index);
+        self.save_settings();
+        self.start_auto_reload(cx);
+        cx.notify();
+        self.notify_settings_page(cx);
+    }
+    fn set_webview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        for pane in &self.columns {
+            let webview = pane.webview.clone();
+            webview.update(cx, |view, _| {
+                if visible {
+                    view.show();
+                } else {
+                    view.hide();
+                }
+            });
+        }
     }
 
     fn open_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1020,7 +1289,19 @@ impl Render for AppView {
                         ),
                 ),
             )
-            .child(div().flex_1().child(self.webview.clone()))
+            .child(h_flex().flex_1().min_w_0().h_full().children(
+                self.columns.iter().enumerate().map(|(index, pane)| {
+                    let mut column = div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(pane.webview.clone());
+                    if index > 0 {
+                        column = column.border_l_1().border_color(cx.theme().border);
+                    }
+                    column
+                }),
+            ))
     }
 }
 
