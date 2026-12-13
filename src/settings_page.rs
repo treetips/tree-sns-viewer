@@ -14,8 +14,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    div, img, px, App, Context, Entity, IntoElement, ObjectFit, Render, SharedString,
-    StyleRefinement, Subscription, Window,
+    div, img, px, App, Context, Entity, FocusHandle, IntoElement, KeyDownEvent, ObjectFit, Render,
+    SharedString, StyleRefinement, Subscription, Window,
 };
 
 use crate::app_view::{AppView, InstallPhase, UpdateState};
@@ -62,10 +62,12 @@ impl SettingsSection {
 
 /// 設定ページの状態。設定の本体は AppView が持ち、ここからは WeakEntity 経由で読み書きする。
 pub struct SettingsPage {
+    focus_handle: FocusHandle,
     app: gpui_kit::WeakEntity<AppView>,
     section: SettingsSection,
     language_select: Entity<SelectState<Vec<SharedString>>>,
     interval_input: Entity<InputState>,
+    periodic_interval_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -98,6 +100,7 @@ impl SettingsPage {
         let lang = initial_settings.resolved_lang();
         let language_index = initial_settings.language_index();
         let interval_secs = initial_settings.reload_interval_secs();
+        let periodic_hours = initial_settings.periodic_reload_interval_hours();
 
         let language_select = cx.new(|cx| {
             SelectState::new(
@@ -112,6 +115,13 @@ impl SettingsPage {
                 .default_value(interval_secs.to_string())
                 .min(crate::settings::MIN_RELOAD_INTERVAL_SECS as f64)
                 .max(3600.0)
+                .step(1.0)
+        });
+        let periodic_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(periodic_hours.to_string())
+                .min(crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64)
+                .max(crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64)
                 .step(1.0)
         });
 
@@ -142,12 +152,38 @@ impl SettingsPage {
             },
         );
 
+        let periodic_interval_subscription = cx.subscribe_in(
+            &periodic_interval_input,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if let Ok(value) = state.read(cx).value().parse::<f64>() {
+                        if let Some(view) = this.app.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.apply_periodic_reload_interval(value, cx)
+                            });
+                        }
+                    }
+                }
+            },
+        );
+
+        // Escで閉じられるよう、初期フォーカスをルートに置く。入力欄への自動フォーカスは無いため競合しない。
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
         Self {
+            focus_handle,
             app,
             section: initial_section,
             language_select,
             interval_input,
-            _subscriptions: vec![language_subscription, interval_subscription],
+            periodic_interval_input,
+            _subscriptions: vec![
+                language_subscription,
+                interval_subscription,
+                periodic_interval_subscription,
+            ],
         }
     }
 
@@ -570,7 +606,7 @@ impl SettingsPage {
             )
             .child(
                 settings_group(cx).child(setting_row(
-                    lang.pick("再読み込み間隔", "Reload interval"),
+                    lang.pick("再読み込み間隔\n（単位は秒）", "Reload interval\n(Unit: seconds)"),
                     v_flex()
                         .w_full()
                         .gap_1()
@@ -586,6 +622,28 @@ impl SettingsPage {
                                 .child(lang.pick(
                                     "「N件のポストを表示」をクリックして自動的に再読み込みする間隔です。最低10秒です。",
                                     "Interval at which \"Show posts\" is clicked automatically. Minimum 10 seconds.",
+                                )),
+                        ),
+                    None,
+                )))
+            .child(
+                settings_group(cx).child(setting_row(
+                    lang.pick("ページの再読み込み間隔\n（単位は時間）", "Page reload interval\n(Unit: hours)"),
+                    v_flex()
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .child(NumberInput::new(&self.periodic_interval_input)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(lang.pick(
+                                    "ホーム画面で表示からこの時間が経ち先頭付近にいるときにページを再読み込みします。長時間の自動読み込みで蓄積する表示データを破棄するためです。",
+                                    "Reloads the page on the home timeline after this much time when near the top. Discards data accumulated by long-running auto reload.",
                                 )),
                         ),
                     None,
@@ -838,6 +896,19 @@ impl Render for SettingsPage {
         };
 
         h_flex()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    // 更新確認ダイアログ表示中は、ダイアログ側のEsc操作として扱う。
+                    let dialog_open = this
+                        .app
+                        .upgrade()
+                        .is_some_and(|view| view.read(cx).install_dialog_open);
+                    if !dialog_open {
+                        window.remove_window();
+                    }
+                }
+            }))
             .size_full()
             .child(self.render_sidebar(cx))
             .child(div().flex_1().min_w_0().min_h_0().h_full().child(content))

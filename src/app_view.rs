@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -16,8 +16,8 @@ use gpui_kit::{
 use gpui_webview::WebView;
 
 use crate::auto_reload::{
-    ads_script, auto_reload_script, select_following_sort_script, select_home_tab_script,
-    video_script,
+    ads_script, auto_reload_script, periodic_reload_script, select_following_sort_script,
+    select_home_tab_script, video_script,
 };
 use crate::i18n::Lang;
 use crate::settings::{font_size_px, Settings as AppSettings};
@@ -87,7 +87,10 @@ pub struct AppView {
     settings_page_slot: Option<std::rc::Rc<std::cell::RefCell<Option<Entity<SettingsPage>>>>>,
     update_state: UpdateState,
     update_pill_dismissed: bool,
+    pub(crate) install_dialog_open: bool,
     _subscriptions: Vec<Subscription>,
+    page_loaded_at: Instant,
+    periodic_reload_requested_at: Option<Instant>,
     _auto_reload_task: Option<Task<()>>,
     _update_task: Option<Task<()>>,
     _pill_task: Option<Task<()>>,
@@ -148,6 +151,9 @@ impl AppView {
             update_state: UpdateState::Idle,
             update_pill_dismissed: false,
             _subscriptions: Vec::new(),
+            page_loaded_at: Instant::now(),
+            periodic_reload_requested_at: None,
+            install_dialog_open: false,
             _auto_reload_task: None,
             _update_task: None,
             _pill_task: None,
@@ -330,6 +336,8 @@ impl AppView {
     /// ページ読み込み完了時に動画制御とデフォルト表示タブを適用する。
     /// タブは読み込み完了直後にはまだ描画されていないことがあるため、少し遅れて再試行する。
     fn on_page_loaded(&mut self, cx: &mut Context<Self>) {
+        self.page_loaded_at = Instant::now();
+        self.periodic_reload_requested_at = None;
         self.apply_video_script(cx);
         self.apply_ads_script(cx);
         self.apply_home_tab_script(cx);
@@ -364,6 +372,17 @@ impl AppView {
                 view.apply_home_tab_script(cx);
                 view.apply_following_sort_with_retries(cx);
                 view.evaluate(cx, &auto_reload_script());
+                // 定期リロードは最後に評価する。先に評価すると後続の自動読み込みがホームリンクをクリックし、フルリロードを打ち消す可能性があるため。
+                // 読み込み完了までタイマーが進まないため、依頼から一定時間は再評価しない。再読み込みのループを防ぐ。
+                let periodic_after =
+                    Duration::from_secs(view.settings.periodic_reload_interval_hours() * 60 * 60);
+                let reload_pending = view
+                    .periodic_reload_requested_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(300));
+                if view.page_loaded_at.elapsed() >= periodic_after && !reload_pending {
+                    view.periodic_reload_requested_at = Some(Instant::now());
+                    view.evaluate(cx, &periodic_reload_script());
+                }
             });
         }));
     }
@@ -376,6 +395,17 @@ impl AppView {
         self.settings.set_reload_interval_secs(secs);
         self.save_settings();
         self.start_auto_reload(cx);
+        cx.notify();
+        self.notify_settings_page(cx);
+    }
+
+    pub(crate) fn apply_periodic_reload_interval(&mut self, value: f64, cx: &mut Context<Self>) {
+        let hours = value.max(0.0).round() as u64;
+        if hours == self.settings.periodic_reload_interval_hours() {
+            return;
+        }
+        self.settings.set_periodic_reload_interval_hours(hours);
+        self.save_settings();
         cx.notify();
         self.notify_settings_page(cx);
     }
@@ -699,6 +729,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.install_dialog_open = true;
         self.set_webview_visible(false, cx);
         let weak = cx.weak_entity();
         let lang = self.lang();
@@ -711,7 +742,10 @@ impl AppView {
             dialog
                 .on_close(move |_, _, cx| {
                     if let Some(view) = close_weak.upgrade() {
-                        view.update(cx, |view, cx| view.set_webview_visible(true, cx));
+                        view.update(cx, |view, cx| {
+                            view.install_dialog_open = false;
+                            view.set_webview_visible(true, cx);
+                        });
                     }
                 })
                 .title(lang.pick("アップデートが有ります", "Update available"))
