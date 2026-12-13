@@ -9,6 +9,8 @@ use crate::i18n::{system_lang, Lang};
 pub struct Settings {
     #[serde(default = "default_reload_interval_secs")]
     reload_interval_secs: u64,
+    #[serde(default = "default_periodic_reload_interval_hours")]
+    periodic_reload_interval_hours: u64,
     #[serde(default)]
     appearance_index: usize,
     #[serde(default = "default_language_index")]
@@ -69,8 +71,19 @@ pub const MIN_RELOAD_INTERVAL_SECS: u64 = 10;
 /// 再読み込み間隔の初期値（秒）。
 pub const DEFAULT_RELOAD_INTERVAL_SECS: u64 = 30;
 
+/// ページの再読み込み間隔の最低値（時間）。
+pub const MIN_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 1;
+/// ページの再読み込み間隔の最大値（時間）。
+pub const MAX_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 24;
+/// ページの再読み込み間隔の初期値（時間）。
+pub const DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 2;
+
 fn default_reload_interval_secs() -> u64 {
     DEFAULT_RELOAD_INTERVAL_SECS
+}
+
+fn default_periodic_reload_interval_hours() -> u64 {
+    DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS
 }
 
 fn default_language_index() -> usize {
@@ -101,6 +114,14 @@ fn default_true() -> bool {
 /// 再読み込み間隔を最低値以上に丸める。
 pub fn clamp_reload_interval_secs(secs: u64) -> u64 {
     secs.max(MIN_RELOAD_INTERVAL_SECS)
+}
+
+/// ページの再読み込み間隔を最低値・最大値の範囲に丸める。
+pub fn clamp_periodic_reload_interval_hours(hours: u64) -> u64 {
+    hours.clamp(
+        MIN_PERIODIC_RELOAD_INTERVAL_HOURS,
+        MAX_PERIODIC_RELOAD_INTERVAL_HOURS,
+    )
 }
 
 fn clamp_index(index: usize) -> usize {
@@ -143,6 +164,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             reload_interval_secs: DEFAULT_RELOAD_INTERVAL_SECS,
+            periodic_reload_interval_hours: DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS,
             appearance_index: 0,
             language_index: default_language_index(),
             font_size_index: default_font_size_index(),
@@ -168,6 +190,15 @@ impl Settings {
     /// 再読み込み間隔を設定する。最低値を下回る場合は最低値に丸める。
     pub fn set_reload_interval_secs(&mut self, secs: u64) {
         self.reload_interval_secs = clamp_reload_interval_secs(secs);
+    }
+
+    pub fn periodic_reload_interval_hours(&self) -> u64 {
+        self.periodic_reload_interval_hours
+    }
+
+    /// ページの再読み込み間隔を設定する。範囲外の場合は最低値・最大値に丸める。
+    pub fn set_periodic_reload_interval_hours(&mut self, hours: u64) {
+        self.periodic_reload_interval_hours = clamp_periodic_reload_interval_hours(hours);
     }
 
     pub fn appearance_index(&self) -> usize {
@@ -293,6 +324,8 @@ impl Settings {
         };
         let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
         settings.reload_interval_secs = clamp_reload_interval_secs(settings.reload_interval_secs);
+        settings.periodic_reload_interval_hours =
+            clamp_periodic_reload_interval_hours(settings.periodic_reload_interval_hours);
         settings.appearance_index = clamp_index(settings.appearance_index);
         settings.language_index = clamp_index(settings.language_index);
         settings.font_size_index = clamp_index(settings.font_size_index);
@@ -375,6 +408,38 @@ mod tests {
                 std::process::id()
             ))
             .join("settings.json")
+    }
+
+    #[test]
+    fn periodic_reload_interval_defaults_to_2_hours_and_clamps() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.periodic_reload_interval_hours(), 2);
+        settings.set_periodic_reload_interval_hours(0);
+        assert_eq!(settings.periodic_reload_interval_hours(), 1);
+        settings.set_periodic_reload_interval_hours(99999);
+        assert_eq!(settings.periodic_reload_interval_hours(), 24);
+        settings.set_periodic_reload_interval_hours(12);
+        assert_eq!(settings.periodic_reload_interval_hours(), 12);
+    }
+
+    #[test]
+    fn periodic_reload_interval_in_file_is_clamped_on_load() {
+        let path = temp_settings_path("periodic-clamp");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 999 }")
+            .expect("write settings");
+        assert_eq!(
+            Settings::load_from(&path).periodic_reload_interval_hours(),
+            24
+        );
+        std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 0 }").expect("write settings");
+        assert_eq!(
+            Settings::load_from(&path).periodic_reload_interval_hours(),
+            1
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     #[test]

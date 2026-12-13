@@ -152,6 +152,29 @@ const tabIsExpanded = (el) => {
 };
 "#;
 
+/// 先頭判定。ウィンドウだけでなくタイムライン要素のスクロールコンテナも含めて見る。
+/// スクロール途中の操作と衝突しないよう、自動読み込みと定期リロードで同じ基準を使う。
+pub(crate) const SCROLL_TOP_JS: &str = r#"
+const effectiveScrollTop = () => {
+  let top =
+    window.scrollY ||
+    document.documentElement.scrollTop ||
+    document.body.scrollTop ||
+    0;
+  let node = document.querySelector('[data-testid="tweet"], article');
+  for (let depth = 0; depth < 10 && node; depth++) {
+    node = node.parentElement;
+    if (!node) {
+      break;
+    }
+    if (typeof node.scrollTop === 'number') {
+      top = Math.max(top, node.scrollTop);
+    }
+  }
+  return top;
+};
+"#;
+
 /// 一定間隔で最新ポストを読み込む JavaScript を組み立てる。
 ///
 /// 優先順位は2段階:
@@ -163,6 +186,7 @@ pub fn auto_reload_script() -> String {
     script.push_str(NORM_HELPERS_JS);
     script.push_str(PILL_DETECT_JS);
     script.push_str(HOME_LINK_JS);
+    script.push_str(SCROLL_TOP_JS);
     script.push_str(
         r#"
   const pill = findPillTarget();
@@ -175,24 +199,6 @@ pub fn auto_reload_script() -> String {
   }
   // 先頭判定はウィンドウだけでなく、タイムライン要素のスクロールコンテナも含めて見る。
   // スクロール途中でホームをクリックすると先頭へ強制移動してしまうため。
-  const effectiveScrollTop = () => {
-    let top =
-      window.scrollY ||
-      document.documentElement.scrollTop ||
-      document.body.scrollTop ||
-      0;
-    let node = document.querySelector('[data-testid="tweet"], article');
-    for (let depth = 0; depth < 10 && node; depth++) {
-      node = node.parentElement;
-      if (!node) {
-        break;
-      }
-      if (typeof node.scrollTop === 'number') {
-        top = Math.max(top, node.scrollTop);
-      }
-    }
-    return top;
-  };
   if (effectiveScrollTop() > 8) {
     return false;
   }
@@ -201,6 +207,42 @@ pub fn auto_reload_script() -> String {
     return false;
   }
   homeLink.click();
+  return true;
+})()
+"#,
+    );
+    script
+}
+
+/// 長時間の表示で蓄積した表示データを破棄するための再読み込み JavaScript。
+///
+/// 先頭判定は自動読み込みと同じ基準を使い、先頭付近でのみ再読み込みする。
+/// スクロール途中に再読み込みすると閲覧位置を奪ってしまうため。
+pub fn periodic_reload_script() -> String {
+    let mut script = String::from("(() => {\n");
+    script.push_str(SCROLL_TOP_JS);
+    script.push_str(
+        r#"
+  if (location.pathname !== '/home' && location.pathname !== '/') {
+    return false;
+  }
+  if (effectiveScrollTop() > 8) {
+    return false;
+  }
+  const active = document.activeElement;
+  if (
+    active &&
+    (active.isContentEditable ||
+      active.tagName === 'TEXTAREA' ||
+      active.tagName === 'INPUT' ||
+      active.tagName === 'SELECT')
+  ) {
+    return false;
+  }
+  if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
+    return false;
+  }
+  location.reload();
   return true;
 })()
 "#,
@@ -503,6 +545,18 @@ mod tests {
         assert!(auto_reload_script().contains(".click()"));
         assert!(auto_reload_script().contains("AppTabBar_Home_Link"));
         assert!(auto_reload_script().contains("effectiveScrollTop"));
+    }
+
+    #[test]
+    fn periodic_reload_script_guards_scroll_position() {
+        let script = periodic_reload_script();
+        let guard = script
+            .find("effectiveScrollTop() > 8")
+            .expect("scroll guard");
+        let reload = script.find("location.reload()").expect("reload");
+        assert!(guard < reload, "reload must come after the scroll guard");
+        assert!(script.contains("activeElement"));
+        assert!(script.contains("[aria-modal=\"true\"]"));
     }
 
     #[test]

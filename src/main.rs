@@ -72,6 +72,15 @@ fn set_dock_icon() {
 fn main() {
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
+        // Why not 入力欄向けの割り当てだけに任せるか: あの割り当ては入力欄の文脈がある前提で、
+        // WebViewのページには編集コマンドが届かずコピペができなかった。文脈条件なしで登録し、
+        // フォーカス中の要素（WebViewや入力欄）の処理に渡す。
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("cmd-c", gpui_kit::base::input::Copy, None),
+            gpui_kit::KeyBinding::new("cmd-x", gpui_kit::base::input::Cut, None),
+            gpui_kit::KeyBinding::new("cmd-v", gpui_kit::base::input::Paste, None),
+            gpui_kit::KeyBinding::new("cmd-a", gpui_kit::base::input::SelectAll, None),
+        ]);
         if cfg!(debug_assertions) {
             set_dock_icon();
         }
