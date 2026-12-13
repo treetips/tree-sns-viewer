@@ -472,8 +472,8 @@ impl SettingsPage {
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(lang.pick(
-                                "起動時と自動読み込み時に適用されます。",
-                                "Applied on launch and on each auto reload.",
+                                "起動時と設定変更時に適用されます。",
+                                "Applied on launch and when changed in settings.",
                             )),
                     ),
                 None,
