@@ -180,7 +180,8 @@ const effectiveScrollTop = () => {
 /// 優先順位は2段階:
 /// 1. 「N件のポストを表示」ピルがあればそれをクリックする（スクロール位置を保ったまま追加される）。
 /// 2. ピルが無く、ホームタイムラインの先頭付近にいる場合はホームアイコンをクリックする。
-///    これによりピルを表示せずに最新ポストが読み込まれる。
+///    表示中のタブのまま最新ポストが再読み込みされる。
+///    フォロー中タブ自体のクリックは再読み込みではなく並び順メニューを開くため使わない。
 pub fn auto_reload_script() -> String {
     let mut script = String::from("(() => {\n");
     script.push_str(NORM_HELPERS_JS);
@@ -544,6 +545,7 @@ mod tests {
         assert!(auto_reload_script().contains("件のポストがあります"));
         assert!(auto_reload_script().contains(".click()"));
         assert!(auto_reload_script().contains("AppTabBar_Home_Link"));
+        assert!(auto_reload_script().contains("findHomeLink"));
         assert!(auto_reload_script().contains("effectiveScrollTop"));
     }
 

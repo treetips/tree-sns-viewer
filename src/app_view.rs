@@ -369,7 +369,7 @@ impl AppView {
         self._auto_reload_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |view, cx| {
-                view.apply_home_tab_script(cx);
+                // 表示中のタブは自動読み込みでは切り替えない。手動で切り替えたタブを設定値へ戻さないため。タブの適用は起動時と設定変更時に行う。
                 view.apply_following_sort_with_retries(cx);
                 view.evaluate(cx, &auto_reload_script());
                 // 定期リロードは最後に評価する。先に評価すると後続の自動読み込みがホームリンクをクリックし、フルリロードを打ち消す可能性があるため。
