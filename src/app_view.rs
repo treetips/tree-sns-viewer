@@ -361,14 +361,6 @@ impl AppView {
         self._auto_reload_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |view, cx| {
-                // TEMP-DIAG: フォロー中タブ内の並び替えUI調査（検証後に削除）
-                let webview_diag = view.webview.clone();
-                webview_diag.update(cx, |wv, _| {
-                    let _ = wv.raw().evaluate_script_with_callback(
-                        r#"JSON.stringify((()=>{const stage=window.__diagStage||0; const tabs=Array.from(document.querySelectorAll('[role=tab]')); const fol=tabs.find(t=>((t.innerText||'').trim().includes('フォロー中'))); let report={stage,tabHtml:fol?fol.outerHTML.slice(0,900):null,clicked:false}; if(stage===0&&fol){window.__diagStage=1; const chev=fol.querySelector('svg')||fol; const clickable=chev.closest('button,[role=button],a,div'); (clickable||fol).click(); report.clicked=true; report.clickedTag=clickable?clickable.tagName:null;} const items=Array.from(document.querySelectorAll('[role=menuitem],[role=menuitemradio],[role=option]')).map(e=>({tag:e.tagName,role:e.getAttribute('role'),sel:e.getAttribute('aria-checked')||e.getAttribute('aria-selected'),txt:((e.innerText||e.textContent||'').replace(/\s+/g,' ').trim().slice(0,60))})).filter(x=>x.txt); report.items=items.slice(0,15); const sortHits=Array.from(document.querySelectorAll('[role=menuitem],[role=menuitemradio],[role=option],button,a,span,div')).filter(e=>{const t=((e.innerText||e.textContent||'').replace(/\s+/g,' ').trim()); return t==='新着'||t==='人気'||t==='最新'||t==='話題'||t==='トップ';}).slice(0,12).map(e=>({tag:e.tagName,role:e.getAttribute('role'),sel:e.getAttribute('aria-checked')||e.getAttribute('aria-selected'),txt:((e.innerText||'').replace(/\s+/g,' ').trim().slice(0,40))})); report.sortHits=sortHits; return report;})())"#,
-                        |result| eprintln!("SORTDIAG {result}"),
-                    );
-                });
                 view.apply_home_tab_script(cx);
                 view.apply_following_sort_with_retries(cx);
                 view.evaluate(cx, &auto_reload_script());

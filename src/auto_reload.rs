@@ -135,6 +135,21 @@ const tabIsSelected = (el) => {
   const owner = el.closest && el.closest('[aria-selected]');
   return !!owner && owner.getAttribute('aria-selected') === 'true';
 };
+const tabIsExpanded = (el) => {
+  if (!el) {
+    return false;
+  }
+  if (el.getAttribute && el.getAttribute('aria-expanded') === 'true') {
+    return true;
+  }
+  const owner = el.closest && el.closest('[aria-expanded]');
+  if (owner && owner.getAttribute('aria-expanded') === 'true') {
+    return true;
+  }
+  return !!(
+    el.querySelector && el.querySelector('[aria-expanded="true"]')
+  );
+};
 "#;
 
 /// 一定間隔で最新ポストを読み込む JavaScript を組み立てる。
@@ -283,24 +298,33 @@ pub fn ads_script(show_ads: bool) -> String {
 ///
 /// フォロー中タブが選択中のときだけ、タブのメニューから指定した並び順を選ぶ。
 /// メニューが開いていなければタブをクリックして開き、aria-expanded を見て二重に開かない。
+/// 希望する項目の選択を確認したら完了として記録し、次回以降はクリックせずに戻る。
+/// フォロー中タブが選択されていないときは完了記録を消すため、タブへ戻った際に再適用される。
+/// 選択済みの項目を確認したときは開いたメニューを閉じる。定期実行で開いたままにしないため。
 pub fn select_following_sort_script(sort_index: usize) -> String {
     let labels: Vec<&str> = if sort_index == crate::settings::FOLLOWING_SORT_POPULAR {
         vec!["人気", "Popular", "Top"]
     } else {
-        vec!["最新", "Latest"]
+        vec!["最新", "新着", "Latest"]
     };
     let labels_js = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
+    let sort_index_js = sort_index.to_string();
     let mut script = String::from("(() => {\n");
     script.push_str(NORM_HELPERS_JS);
     script.push_str(TAB_DETECT_JS);
     script.push_str(&format!(
         r#"
   if (location.pathname !== '/home' && location.pathname !== '/') {{
+    delete window.__snsFollowingSortAppliedFor;
     return false;
   }}
   const followingTab = findTabTarget(['フォロー中', 'Following']);
   if (!followingTab || !tabIsSelected(followingTab)) {{
+    delete window.__snsFollowingSortAppliedFor;
     return false;
+  }}
+  if (window.__snsFollowingSortAppliedFor === {sort_index_js}) {{
+    return true;
   }}
   const wanted = {labels_js};
   const findSortItem = () =>
@@ -318,12 +342,16 @@ pub fn select_following_sort_script(sort_index: usize) -> String {
   const item = findSortItem();
   if (item) {{
     if (item.getAttribute('aria-checked') === 'true') {{
+      window.__snsFollowingSortAppliedFor = {sort_index_js};
+      if (tabIsExpanded(followingTab)) {{
+        followingTab.click();
+      }}
       return true;
     }}
     item.click();
     return true;
   }}
-  if (followingTab.getAttribute('aria-expanded') === 'true') {{
+  if (tabIsExpanded(followingTab)) {{
     return false;
   }}
   followingTab.click();
@@ -501,8 +529,11 @@ mod tests {
     fn select_following_sort_script_matches_labels() {
         let latest = select_following_sort_script(crate::settings::FOLLOWING_SORT_LATEST);
         assert!(latest.contains("最新"));
+        assert!(latest.contains("新着"));
         assert!(latest.contains("menuitemradio"));
         assert!(latest.contains("aria-expanded"));
+        assert!(latest.contains("tabIsExpanded"));
+        assert!(latest.contains("__snsFollowingSortAppliedFor"));
         let popular = select_following_sort_script(crate::settings::FOLLOWING_SORT_POPULAR);
         assert!(popular.contains("人気"));
         assert!(popular.contains("Popular"));
