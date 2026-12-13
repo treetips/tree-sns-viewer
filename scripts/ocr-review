@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Open Code Review を実行する。利用可能な OpenCode Go モデルを順に探し、
+# 見つかった最初のモデルでレビューを実行する。
+# 設定は一時的なものとし、終了時に必ず元へ戻す。
+
+# 試す順番。現在の既定モデルを先頭に置き、その後に無料モデルを並べる。
+models=(
+  deepseek-v4.1-flash
+  beam-free
+  hy4-flash-free
+  glm-5.3-flash
+  mimo-v2.6-flash
+  qwen3.8-flash
+)
+
+config="$HOME/.opencodereview/config.json"
+backup="$(mktemp)"
+cp "$config" "$backup"
+
+original_model="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["custom_providers"]["opencode-go"]["model"])' "$config")"
+
+cleanup() {
+  cp "$backup" "$config"
+  rm -f "$backup"
+}
+trap cleanup EXIT
+
+# 推論量を low に固定する。
+ocr config set custom_providers.opencode-go.extra_body '{"reasoning_effort":"low"}' >/dev/null
+
+for model in "${models[@]}"; do
+  ocr config set custom_providers.opencode-go.model "$model" >/dev/null
+  if OCR_LLM_TIMEOUT=20 ocr llm test >/dev/null 2>&1; then
+    echo "Using model: $model" >&2
+    exec ocr review "$@"
+  fi
+  echo "Skipping unavailable model: $model" >&2
+done
+
+echo "No available OpenCode Go model found (original: $original_model)" >&2
+exit 1

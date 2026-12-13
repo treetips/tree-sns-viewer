@@ -1,0 +1,16 @@
+# ADRはローカルで管理する
+/docs/adr
+
+# コードレビューログはローカルで管理する
+/docs/code-review
+
+# skillsはgit管理しない
+.agents/skills
+.dsh/*
+
+# ビルド成果物
+/target
+/dist-tools
+/dist-release
+.DS_Store
+.rumdl_cache/

@@ -1,0 +1,490 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{system_lang, Lang};
+
+/// アプリケーション設定。保存先は README 記載の ~/.config/tree-sns-viewer/settings.json。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default = "default_reload_interval_secs")]
+    reload_interval_secs: u64,
+    #[serde(default)]
+    appearance_index: usize,
+    #[serde(default = "default_language_index")]
+    language_index: usize,
+    #[serde(default = "default_font_size_index")]
+    font_size_index: usize,
+    #[serde(default = "default_true")]
+    hover_preview_enabled: bool,
+    #[serde(default)]
+    hover_preview_audio_enabled: bool,
+    #[serde(default)]
+    video_auto_load_enabled: bool,
+    #[serde(default = "default_true")]
+    show_ads_enabled: bool,
+    #[serde(default = "default_home_tab_index")]
+    home_tab_index: usize,
+    #[serde(default)]
+    following_sort_index: usize,
+    #[serde(default)]
+    window_width: Option<f32>,
+    #[serde(default)]
+    window_height: Option<f32>,
+    #[serde(default)]
+    settings_window_width: Option<f32>,
+    #[serde(default)]
+    settings_window_height: Option<f32>,
+}
+
+/// 表示言語の選択。インデックスは設定ファイルの保存値と対応する。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppLanguage {
+    Automatic,
+    Japanese,
+    English,
+}
+
+impl AppLanguage {
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => AppLanguage::Japanese,
+            2 => AppLanguage::English,
+            _ => AppLanguage::Automatic,
+        }
+    }
+
+    /// 明示指定時の言語。自動の場合は OS の設定から解決する。
+    pub fn resolved(self) -> Lang {
+        match self {
+            AppLanguage::Japanese => Lang::Japanese,
+            AppLanguage::English => Lang::English,
+            AppLanguage::Automatic => system_lang(),
+        }
+    }
+}
+
+/// 再読み込み間隔の最低値（秒）。短い間隔では Rate Limit でエラーになるため下限を設ける。
+pub const MIN_RELOAD_INTERVAL_SECS: u64 = 10;
+/// 再読み込み間隔の初期値（秒）。
+pub const DEFAULT_RELOAD_INTERVAL_SECS: u64 = 30;
+
+fn default_reload_interval_secs() -> u64 {
+    DEFAULT_RELOAD_INTERVAL_SECS
+}
+
+fn default_language_index() -> usize {
+    1
+}
+
+fn default_font_size_index() -> usize {
+    1
+}
+
+/// ホームタブの選択肢。おすすめ。
+pub const HOME_TAB_FOR_YOU: usize = 0;
+/// ホームタブの選択肢。フォロー中。
+pub const HOME_TAB_FOLLOWING: usize = 1;
+/// フォロー中の並び順。最新（新着）。
+pub const FOLLOWING_SORT_LATEST: usize = 0;
+/// フォロー中の並び順。人気。
+pub const FOLLOWING_SORT_POPULAR: usize = 1;
+
+fn default_home_tab_index() -> usize {
+    HOME_TAB_FOLLOWING
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 再読み込み間隔を最低値以上に丸める。
+pub fn clamp_reload_interval_secs(secs: u64) -> u64 {
+    secs.max(MIN_RELOAD_INTERVAL_SECS)
+}
+
+fn clamp_index(index: usize) -> usize {
+    index.min(2)
+}
+
+/// 文字サイズの選択肢に対応するフォントサイズ（px）。
+pub fn font_size_px(font_size_index: usize) -> f32 {
+    match font_size_index {
+        0 => 14.0,
+        2 => 18.0,
+        _ => 16.0,
+    }
+}
+
+const MIN_WINDOW_WIDTH: f32 = 320.0;
+const MAX_WINDOW_WIDTH: f32 = 7680.0;
+const MIN_WINDOW_HEIGHT: f32 = 240.0;
+const MAX_WINDOW_HEIGHT: f32 = 4320.0;
+
+fn sized(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
+    let (width, height) = (width?, height?);
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some((
+        width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+        height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+    ))
+}
+
+fn set_sized(width: &mut Option<f32>, height: &mut Option<f32>, new_width: f32, new_height: f32) {
+    if new_width.is_finite() && new_height.is_finite() && new_width > 0.0 && new_height > 0.0 {
+        *width = Some(new_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH));
+        *height = Some(new_height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT));
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            reload_interval_secs: DEFAULT_RELOAD_INTERVAL_SECS,
+            appearance_index: 0,
+            language_index: default_language_index(),
+            font_size_index: default_font_size_index(),
+            hover_preview_enabled: true,
+            hover_preview_audio_enabled: false,
+            video_auto_load_enabled: false,
+            show_ads_enabled: true,
+            home_tab_index: default_home_tab_index(),
+            following_sort_index: FOLLOWING_SORT_LATEST,
+            window_width: None,
+            window_height: None,
+            settings_window_width: None,
+            settings_window_height: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn reload_interval_secs(&self) -> u64 {
+        self.reload_interval_secs
+    }
+
+    /// 再読み込み間隔を設定する。最低値を下回る場合は最低値に丸める。
+    pub fn set_reload_interval_secs(&mut self, secs: u64) {
+        self.reload_interval_secs = clamp_reload_interval_secs(secs);
+    }
+
+    pub fn appearance_index(&self) -> usize {
+        self.appearance_index
+    }
+
+    pub fn set_appearance_index(&mut self, index: usize) {
+        self.appearance_index = clamp_index(index);
+    }
+
+    pub fn language_index(&self) -> usize {
+        self.language_index
+    }
+
+    pub fn set_language_index(&mut self, index: usize) {
+        self.language_index = clamp_index(index);
+    }
+
+    /// 表示言語の選択。
+    pub fn language(&self) -> AppLanguage {
+        AppLanguage::from_index(self.language_index)
+    }
+
+    /// 実際に表示する言語（自動は OS の設定から解決）。
+    pub fn resolved_lang(&self) -> Lang {
+        self.language().resolved()
+    }
+
+    pub fn font_size_index(&self) -> usize {
+        self.font_size_index
+    }
+
+    pub fn set_font_size_index(&mut self, index: usize) {
+        self.font_size_index = clamp_index(index);
+    }
+
+    pub fn hover_preview_enabled(&self) -> bool {
+        self.hover_preview_enabled
+    }
+
+    pub fn set_hover_preview_enabled(&mut self, enabled: bool) {
+        self.hover_preview_enabled = enabled;
+    }
+
+    pub fn hover_preview_audio_enabled(&self) -> bool {
+        self.hover_preview_audio_enabled
+    }
+
+    pub fn set_hover_preview_audio_enabled(&mut self, enabled: bool) {
+        self.hover_preview_audio_enabled = enabled;
+    }
+
+    pub fn video_auto_load_enabled(&self) -> bool {
+        self.video_auto_load_enabled
+    }
+
+    pub fn set_video_auto_load_enabled(&mut self, enabled: bool) {
+        self.video_auto_load_enabled = enabled;
+    }
+
+    pub fn show_ads_enabled(&self) -> bool {
+        self.show_ads_enabled
+    }
+
+    pub fn set_show_ads_enabled(&mut self, enabled: bool) {
+        self.show_ads_enabled = enabled;
+    }
+
+    /// Xのデフォルト表示タブ（0: おすすめ、1: フォロー中）。
+    pub fn home_tab_index(&self) -> usize {
+        self.home_tab_index
+    }
+
+    pub fn set_home_tab_index(&mut self, index: usize) {
+        self.home_tab_index = index.min(HOME_TAB_FOLLOWING);
+    }
+
+    /// フォロー中の並び順（0: 新着、1: 人気）。
+    pub fn following_sort_index(&self) -> usize {
+        self.following_sort_index
+    }
+
+    pub fn set_following_sort_index(&mut self, index: usize) {
+        self.following_sort_index = index.min(FOLLOWING_SORT_POPULAR);
+    }
+
+    /// メインウィンドウのサイズ（幅・高さ）。不正な値や未保存の場合は None。
+    pub fn window_size(&self) -> Option<(f32, f32)> {
+        sized(self.window_width, self.window_height)
+    }
+
+    pub fn set_window_size(&mut self, width: f32, height: f32) {
+        set_sized(
+            &mut self.window_width,
+            &mut self.window_height,
+            width,
+            height,
+        );
+    }
+
+    /// 設定ウィンドウのサイズ（幅・高さ）。不正な値や未保存の場合は None。
+    pub fn settings_window_size(&self) -> Option<(f32, f32)> {
+        sized(self.settings_window_width, self.settings_window_height)
+    }
+
+    pub fn set_settings_window_size(&mut self, width: f32, height: f32) {
+        set_sized(
+            &mut self.settings_window_width,
+            &mut self.settings_window_height,
+            width,
+            height,
+        );
+    }
+
+    /// 既定の保存先から設定を読み込む。ファイルが無い・読めない・不正な場合は初期値を返す。
+    pub fn load() -> Self {
+        Self::load_from(&settings_path())
+    }
+
+    pub fn load_from(path: &std::path::Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        settings.reload_interval_secs = clamp_reload_interval_secs(settings.reload_interval_secs);
+        settings.appearance_index = clamp_index(settings.appearance_index);
+        settings.language_index = clamp_index(settings.language_index);
+        settings.font_size_index = clamp_index(settings.font_size_index);
+        settings.home_tab_index = settings.home_tab_index.min(HOME_TAB_FOLLOWING);
+        settings.following_sort_index = settings.following_sort_index.min(FOLLOWING_SORT_POPULAR);
+        if let Some((w, h)) = settings.window_size() {
+            settings.window_width = Some(w);
+            settings.window_height = Some(h);
+        } else {
+            settings.window_width = None;
+            settings.window_height = None;
+        }
+        if let Some((w, h)) = settings.settings_window_size() {
+            settings.settings_window_width = Some(w);
+            settings.settings_window_height = Some(h);
+        } else {
+            settings.settings_window_width = None;
+            settings.settings_window_height = None;
+        }
+        settings
+    }
+
+    /// 既定の保存先へ設定を保存する。
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&settings_path())
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        std::fs::write(path, text)
+    }
+}
+
+/// 設定ファイルの保存先を返す。
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+fn config_dir() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".config").join("tree-sns-viewer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_is_30_seconds() {
+        assert_eq!(Settings::default().reload_interval_secs(), 30);
+    }
+
+    #[test]
+    fn interval_is_clamped_to_minimum_10_seconds() {
+        let mut settings = Settings::default();
+        settings.set_reload_interval_secs(1);
+        assert_eq!(settings.reload_interval_secs(), 10);
+        settings.set_reload_interval_secs(10);
+        assert_eq!(settings.reload_interval_secs(), 10);
+        settings.set_reload_interval_secs(45);
+        assert_eq!(settings.reload_interval_secs(), 45);
+    }
+
+    #[test]
+    fn missing_file_loads_default() {
+        let path = std::env::temp_dir().join("tree-sns-viewer-test-missing/settings.json");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+    }
+
+    fn temp_settings_path(name: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!(
+                "tree-sns-viewer-test-{name}-{}",
+                std::process::id()
+            ))
+            .join("settings.json")
+    }
+
+    #[test]
+    fn settings_round_trip_through_file() {
+        let path = temp_settings_path("roundtrip");
+        let mut settings = Settings::default();
+        settings.set_reload_interval_secs(60);
+        settings.save_to(&path).expect("save settings");
+        assert_eq!(Settings::load_from(&path).reload_interval_secs(), 60);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn below_minimum_in_file_is_clamped_on_load() {
+        let path = temp_settings_path("clamp");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"reload_interval_secs\": 3 }").expect("write settings");
+        assert_eq!(Settings::load_from(&path).reload_interval_secs(), 10);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn invalid_file_loads_default() {
+        let path = temp_settings_path("invalid");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "not json").expect("write settings");
+        assert_eq!(Settings::load_from(&path), Settings::default());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn defaults_match_reference_settings() {
+        let settings = Settings::default();
+        assert_eq!(settings.appearance_index(), 0);
+        assert_eq!(settings.language_index(), 1);
+        assert_eq!(settings.font_size_index(), 1);
+        assert!(settings.hover_preview_enabled());
+        assert!(!settings.hover_preview_audio_enabled());
+        assert!(!settings.video_auto_load_enabled());
+        assert!(settings.show_ads_enabled());
+        assert_eq!(settings.home_tab_index(), HOME_TAB_FOLLOWING);
+        assert_eq!(settings.following_sort_index(), FOLLOWING_SORT_LATEST);
+    }
+
+    #[test]
+    fn indices_are_clamped_on_load_and_set() {
+        let path = temp_settings_path("indices");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(
+            &path,
+            "{ \"appearance_index\": 9, \"language_index\": 9, \"font_size_index\": 9 }",
+        )
+        .expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.appearance_index(), 2);
+        assert_eq!(settings.language_index(), 2);
+        assert_eq!(settings.font_size_index(), 2);
+        let mut settings = Settings::default();
+        settings.set_appearance_index(99);
+        assert_eq!(settings.appearance_index(), 2);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn old_settings_file_without_new_keys_loads_with_defaults() {
+        let path = temp_settings_path("old");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"reload_interval_secs\": 45 }").expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.reload_interval_secs(), 45);
+        assert_eq!(settings.language_index(), 1);
+        assert!(settings.hover_preview_enabled());
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn window_sizes_default_to_none_and_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.window_size(), None);
+        assert_eq!(settings.settings_window_size(), None);
+        settings.set_window_size(451.0, 1196.0);
+        assert_eq!(settings.window_size(), Some((451.0, 1196.0)));
+        settings.set_settings_window_size(980.0, 640.0);
+        assert_eq!(settings.settings_window_size(), Some((980.0, 640.0)));
+    }
+
+    #[test]
+    fn window_sizes_are_clamped_and_invalid_ignored() {
+        let mut settings = Settings::default();
+        settings.set_window_size(10.0, 99999.0);
+        assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
+        settings.set_window_size(f32::NAN, 600.0);
+        assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
+    }
+
+    #[test]
+    fn font_size_px_maps_indices() {
+        assert_eq!(font_size_px(0), 14.0);
+        assert_eq!(font_size_px(1), 16.0);
+        assert_eq!(font_size_px(2), 18.0);
+        assert_eq!(font_size_px(99), 16.0);
+    }
+}

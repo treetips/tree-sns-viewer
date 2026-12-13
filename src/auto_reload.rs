@@ -1,0 +1,520 @@
+/// DOM操作で共通して使うテキスト正規化ヘルパー。
+pub(crate) const NORM_HELPERS_JS: &str = r#"
+const norm = (el) =>
+  (((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim());
+const textsOf = (el) => {
+  const texts = [norm(el)];
+  const aria = el.getAttribute && el.getAttribute('aria-label');
+  if (aria) {
+    texts.push(aria.replace(/\s+/g, ' ').trim());
+  }
+  return texts.filter((text) => text.length > 0);
+};
+"#;
+
+/// 「N件のポストを表示」ピルのクリック対象要素を探す共通部品。
+///
+/// DOM構造の変化に備え、テキストの完全一致を基本とし、無ければ部分一致に緩める。
+/// 一致要素が複数ある場合は最短（最も内側）を選び、同長なら子要素を優先する。
+/// 祖先要素をクリックしても子要素のボタンは反応しないため。
+pub(crate) const PILL_DETECT_JS: &str = r#"
+const findPillTarget = () => {
+  const pillPatterns = [
+    /^\d[\d,]*\s*件のポストを表示$/,
+    /^\d[\d,]*\s*件のポストがあります$/,
+    /^\d[\d,]*\s+posts?(\s+to\s+show)?$/i,
+  ];
+  const pillLoose = /件のポストを表示|件のポストがあります|posts?\s+(to\s+)?show/i;
+  const candidates = Array.from(
+    document.querySelectorAll('button, [role="button"], a, div, span, li')
+  );
+  let matches = candidates.filter((node) =>
+    textsOf(node).some((text) => pillPatterns.some((pattern) => pattern.test(text)))
+  );
+  if (!matches.length) {
+    matches = candidates.filter((node) =>
+      textsOf(node).some((text) => pillLoose.test(text))
+    );
+  }
+  if (!matches.length) {
+    return null;
+  }
+  matches.sort((a, b) => {
+    const lengthDelta =
+      (a.textContent || '').trim().length - (b.textContent || '').trim().length;
+    if (lengthDelta !== 0) {
+      return lengthDelta;
+    }
+    if (a.contains(b)) {
+      return 1;
+    }
+    if (b.contains(a)) {
+      return -1;
+    }
+    return 0;
+  });
+  const target = matches[0];
+  return (target.closest && target.closest('button, [role="button"], a')) || target;
+};
+"#;
+
+/// ホームアイコンのリンクを探す共通部品。testid・aria-label・nav内・テキストの順に試す。
+pub(crate) const HOME_LINK_JS: &str = r#"
+const findHomeLink = () => {
+  const anchors = Array.from(document.querySelectorAll('a'));
+  return (
+    document.querySelector('a[data-testid="AppTabBar_Home_Link"]') ||
+    anchors.find((anchor) =>
+      /ホーム|^Home$/i.test(anchor.getAttribute('aria-label') || '')
+    ) ||
+    anchors.find((anchor) => anchor.pathname === '/home' && anchor.closest('nav')) ||
+    anchors.find(
+      (anchor) =>
+        anchor.pathname === '/home' &&
+        (norm(anchor) === 'ホーム' || /^Home$/i.test(norm(anchor)))
+    ) ||
+    null
+  );
+};
+const homeLinkStrategy = (link) => {
+  if (!link) {
+    return null;
+  }
+  if (link.getAttribute('data-testid') === 'AppTabBar_Home_Link') {
+    return 'testid';
+  }
+  if (/ホーム|^Home$/i.test(link.getAttribute('aria-label') || '')) {
+    return 'aria-label';
+  }
+  if (link.closest('nav')) {
+    return 'nav';
+  }
+  return 'text';
+};
+"#;
+
+/// ホーム画面のタブを探す共通部品。role="tab" を基本とし、tablist内・画面上部の要素も探す。
+/// `norm` が定義済みであることを前提とする。
+pub(crate) const TAB_DETECT_JS: &str = r#"
+const findTabTarget = (wanted) => {
+  const matchesLabel = (el) => {
+    const texts = [
+      norm(el),
+      ((el.getAttribute && el.getAttribute('aria-label')) || '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    ];
+    return wanted.some((label) => texts.some((text) => text.includes(label)));
+  };
+  const seen = new Set();
+  const primary = Array.from(
+    document.querySelectorAll('[role="tab"], [aria-selected]')
+  ).filter((el) => (seen.has(el) ? false : (seen.add(el), true)));
+  let target = primary.find(matchesLabel);
+  if (!target) {
+    target = Array.from(
+      document.querySelectorAll(
+        '[role="tablist"] a, [role="tablist"] button, [role="tablist"] div, [role="tablist"] span'
+      )
+    ).find(matchesLabel);
+  }
+  if (!target) {
+    target = Array.from(document.querySelectorAll('a, button, div, span')).find(
+      (el) => matchesLabel(el) && el.getBoundingClientRect().top < 400
+    );
+  }
+  return target || null;
+};
+const tabIsSelected = (el) => {
+  if (!el) {
+    return false;
+  }
+  if (el.getAttribute('aria-selected') === 'true') {
+    return true;
+  }
+  const owner = el.closest && el.closest('[aria-selected]');
+  return !!owner && owner.getAttribute('aria-selected') === 'true';
+};
+"#;
+
+/// 一定間隔で最新ポストを読み込む JavaScript を組み立てる。
+///
+/// 優先順位は2段階:
+/// 1. 「N件のポストを表示」ピルがあればそれをクリックする（スクロール位置を保ったまま追加される）。
+/// 2. ピルが無く、ホームタイムラインの先頭付近にいる場合はホームアイコンをクリックする。
+///    これによりピルを表示せずに最新ポストが読み込まれる。
+pub fn auto_reload_script() -> String {
+    let mut script = String::from("(() => {\n");
+    script.push_str(NORM_HELPERS_JS);
+    script.push_str(PILL_DETECT_JS);
+    script.push_str(HOME_LINK_JS);
+    script.push_str(
+        r#"
+  const pill = findPillTarget();
+  if (pill) {
+    pill.click();
+    return true;
+  }
+  if (location.pathname !== '/home' && location.pathname !== '/') {
+    return false;
+  }
+  // 先頭判定はウィンドウだけでなく、タイムライン要素のスクロールコンテナも含めて見る。
+  // スクロール途中でホームをクリックすると先頭へ強制移動してしまうため。
+  const effectiveScrollTop = () => {
+    let top =
+      window.scrollY ||
+      document.documentElement.scrollTop ||
+      document.body.scrollTop ||
+      0;
+    let node = document.querySelector('[data-testid="tweet"], article');
+    for (let depth = 0; depth < 10 && node; depth++) {
+      node = node.parentElement;
+      if (!node) {
+        break;
+      }
+      if (typeof node.scrollTop === 'number') {
+        top = Math.max(top, node.scrollTop);
+      }
+    }
+    return top;
+  };
+  if (effectiveScrollTop() > 8) {
+    return false;
+  }
+  const homeLink = findHomeLink();
+  if (!homeLink) {
+    return false;
+  }
+  homeLink.click();
+  return true;
+})()
+"#,
+    );
+    script
+}
+
+/// デフォルト表示タブを選択する JavaScript。
+///
+/// ホームタイムライン上部のタブ（おすすめ／フォロー中）から、指定したタブをクリックする。
+/// すでに選択中の場合は何もしない。ホーム以外のページでは何もしない。
+pub fn select_home_tab_script(tab_index: usize) -> String {
+    let labels: Vec<&str> = if tab_index == crate::settings::HOME_TAB_FOR_YOU {
+        vec!["おすすめ", "For you"]
+    } else {
+        vec!["フォロー中", "Following"]
+    };
+    let labels_js = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
+    let mut script = String::from("(() => {\n");
+    script.push_str(NORM_HELPERS_JS);
+    script.push_str(TAB_DETECT_JS);
+    script.push_str(&format!(
+        r#"
+  if (location.pathname !== '/home' && location.pathname !== '/') {{
+    return false;
+  }}
+  const target = findTabTarget({labels_js});
+  if (!target) {{
+    return false;
+  }}
+  if (tabIsSelected(target)) {{
+    return true;
+  }}
+  target.click();
+  return true;
+}})()
+"#
+    ));
+    script
+}
+/// 広告ポストの表示・非表示を設定する JavaScript。
+///
+/// 広告の検出は複数の手がかりを使う（プロモーション／Promoted のラベル要素、
+/// placementTracking）。表示設定だけを更新する場合は `window.__snsAdsConfig` を差し替える。
+/// コントローラは初回だけ設置し、以降は定期走査で設定を参照する。
+pub fn ads_script(show_ads: bool) -> String {
+    let show_ads_js = if show_ads { "true" } else { "false" };
+    format!(
+        r#"
+(() => {{
+  window.__snsAdsConfig = {{ showAds: {show_ads_js} }};
+  const norm = (el) =>
+    (((el && (el.innerText || el.textContent)) || '').replace(/\\s+/g, ' ').trim());
+  const isAd = (article) => {{
+    if (article.querySelector('[data-testid="placementTracking"]')) {{
+      return true;
+    }}
+    return Array.from(article.querySelectorAll('*')).some((el) => {{
+      const text = norm(el);
+      return (
+        text === 'プロモーション' ||
+        text === '広告' ||
+        /^promoted$/i.test(text) ||
+        /^sponsored$/i.test(text) ||
+        /からの広告$/.test(text)
+      );
+    }});
+  }};
+  const scan = () => {{
+    const config = window.__snsAdsConfig || {{ showAds: true }};
+    document.querySelectorAll('article').forEach((article) => {{
+      if (!config.showAds && isAd(article)) {{
+        if (article.style.display !== 'none') {{
+          article.style.display = 'none';
+          article.dataset.snsAdHidden = '1';
+        }}
+      }} else if (article.dataset && article.dataset.snsAdHidden === '1') {{
+        article.style.display = '';
+        delete article.dataset.snsAdHidden;
+      }}
+    }});
+  }};
+  if (!window.__snsAdsInstalled) {{
+    window.__snsAdsInstalled = true;
+    setInterval(scan, 500);
+  }}
+  scan();
+  return true;
+}})()
+"#
+    )
+}
+
+/// フォロー中の並び順（最新／人気）を選択する JavaScript。
+///
+/// フォロー中タブが選択中のときだけ、タブのメニューから指定した並び順を選ぶ。
+/// メニューが開いていなければタブをクリックして開き、aria-expanded を見て二重に開かない。
+pub fn select_following_sort_script(sort_index: usize) -> String {
+    let labels: Vec<&str> = if sort_index == crate::settings::FOLLOWING_SORT_POPULAR {
+        vec!["人気", "Popular", "Top"]
+    } else {
+        vec!["最新", "Latest"]
+    };
+    let labels_js = serde_json::to_string(&labels).unwrap_or_else(|_| "[]".to_string());
+    let mut script = String::from("(() => {\n");
+    script.push_str(NORM_HELPERS_JS);
+    script.push_str(TAB_DETECT_JS);
+    script.push_str(&format!(
+        r#"
+  if (location.pathname !== '/home' && location.pathname !== '/') {{
+    return false;
+  }}
+  const followingTab = findTabTarget(['フォロー中', 'Following']);
+  if (!followingTab || !tabIsSelected(followingTab)) {{
+    return false;
+  }}
+  const wanted = {labels_js};
+  const findSortItem = () =>
+    Array.from(
+      document.querySelectorAll('[role="menuitemradio"], [role="menuitem"], [role="option"]')
+    ).find((item) => {{
+      const texts = [
+        norm(item),
+        ((item.getAttribute && item.getAttribute('aria-label')) || '')
+          .replace(/\\s+/g, ' ')
+          .trim(),
+      ];
+      return wanted.some((label) => texts.some((text) => text === label));
+    }});
+  const item = findSortItem();
+  if (item) {{
+    if (item.getAttribute('aria-checked') === 'true') {{
+      return true;
+    }}
+    item.click();
+    return true;
+  }}
+  if (followingTab.getAttribute('aria-expanded') === 'true') {{
+    return false;
+  }}
+  followingTab.click();
+  return true;
+}})()
+"#
+    ));
+    script
+}
+
+/// 動画の自動読み込みとホバー時再生の設定をページへ反映する JavaScript。
+///
+/// 設定だけを更新する場合は `window.__snsVideoConfig` を差し替える。
+/// コントローラは初回だけ設置し、以降は定期走査で設定を参照する。
+/// 自動読み込みがオフのときは動画を停止し、`preload` を止めて読み込みも抑える。
+/// ユーザーがクリックして再生した動画は一定時間そのままにする。
+pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> String {
+    let auto_load_js = if auto_load { "true" } else { "false" };
+    let hover_enabled_js = if hover_enabled { "true" } else { "false" };
+    let hover_audio_js = if hover_audio { "true" } else { "false" };
+    format!(
+        r#"
+(() => {{
+  window.__snsVideoConfig = {{
+    autoLoad: {auto_load_js},
+    hoverEnabled: {hover_enabled_js},
+    hoverAudio: {hover_audio_js},
+  }};
+  if (window.__snsVideoInstalled) {{
+    return true;
+  }}
+  window.__snsVideoInstalled = true;
+  let hovered = null;
+  const findVideo = (target) => {{
+    if (!(target instanceof Element)) {{
+      return null;
+    }}
+    if (target.tagName === 'VIDEO') {{
+      return target;
+    }}
+    const direct = target.closest && target.closest('video');
+    if (direct) {{
+      return direct;
+    }}
+    let node = target;
+    for (let depth = 0; depth < 6 && node; depth++) {{
+      node = node.parentElement;
+      if (!node) {{
+        break;
+      }}
+      const found = node.querySelector && node.querySelector('video');
+      if (found) {{
+        return found;
+      }}
+      if (
+        node.tagName === 'ARTICLE' ||
+        (node.getAttribute && node.getAttribute('data-testid') === 'tweet')
+      ) {{
+        break;
+      }}
+    }}
+    return null;
+  }};
+  const inViewport = (video) => {{
+    const rect = video.getBoundingClientRect();
+    return (
+      rect.bottom > 0 &&
+      rect.top < window.innerHeight &&
+      rect.right > 0 &&
+      rect.left < window.innerWidth
+    );
+  }};
+  document.addEventListener('mouseover', (event) => {{
+    const video = findVideo(event.target);
+    if (video) {{
+      hovered = video;
+    }}
+  }}, true);
+  document.addEventListener('mouseout', (event) => {{
+    if (
+      hovered &&
+      !hovered.contains(event.relatedTarget) &&
+      findVideo(event.relatedTarget) !== hovered
+    ) {{
+      hovered = null;
+    }}
+  }}, true);
+  document.addEventListener('click', (event) => {{
+    const video = findVideo(event.target);
+    if (video) {{
+      video.__snsUserPlayUntil = Date.now() + 15000;
+    }}
+  }}, true);
+  const scan = () => {{
+    const config = window.__snsVideoConfig || {{
+      autoLoad: false,
+      hoverEnabled: false,
+      hoverAudio: false,
+    }};
+    document.querySelectorAll('video').forEach((video) => {{
+      if ((video.__snsUserPlayUntil || 0) > Date.now()) {{
+        return;
+      }}
+      const isHovered = video === hovered;
+      let shouldPlay = false;
+      let muted = true;
+      if (isHovered && config.hoverEnabled) {{
+        shouldPlay = true;
+        muted = !config.hoverAudio;
+      }} else if (config.autoLoad && inViewport(video)) {{
+        shouldPlay = true;
+        muted = true;
+      }}
+      if (!config.autoLoad && !isHovered && video.preload !== 'none') {{
+        try {{
+          video.preload = 'none';
+        }} catch (error) {{}}
+      }}
+      if (shouldPlay) {{
+        if (video.paused) {{
+          video.muted = muted;
+          const played = video.play && video.play();
+          if (played && played.catch) {{
+            played.catch(() => {{}});
+          }}
+        }} else if (isHovered && video.muted !== muted) {{
+          video.muted = muted;
+        }}
+      }} else if (!video.paused) {{
+        video.pause();
+      }}
+    }});
+  }};
+  scan();
+  setInterval(scan, 250);
+  return true;
+}})()
+"#
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_clicks_new_posts_element() {
+        assert!(auto_reload_script().contains("件のポストを表示"));
+        assert!(auto_reload_script().contains("件のポストがあります"));
+        assert!(auto_reload_script().contains(".click()"));
+        assert!(auto_reload_script().contains("AppTabBar_Home_Link"));
+        assert!(auto_reload_script().contains("effectiveScrollTop"));
+    }
+
+    #[test]
+    fn select_home_tab_script_matches_labels() {
+        let following = select_home_tab_script(crate::settings::HOME_TAB_FOLLOWING);
+        assert!(following.contains("フォロー中"));
+        assert!(following.contains("Following"));
+        assert!(following.contains("aria-selected"));
+        let for_you = select_home_tab_script(crate::settings::HOME_TAB_FOR_YOU);
+        assert!(for_you.contains("おすすめ"));
+        assert!(for_you.contains("For you"));
+    }
+
+    #[test]
+    fn ads_script_embeds_config() {
+        let script = ads_script(false);
+        assert!(script.contains("showAds: false"));
+        assert!(script.contains("プロモーション"));
+        assert!(script.contains("placementTracking"));
+        assert!(ads_script(true).contains("showAds: true"));
+    }
+
+    #[test]
+    fn select_following_sort_script_matches_labels() {
+        let latest = select_following_sort_script(crate::settings::FOLLOWING_SORT_LATEST);
+        assert!(latest.contains("最新"));
+        assert!(latest.contains("menuitemradio"));
+        assert!(latest.contains("aria-expanded"));
+        let popular = select_following_sort_script(crate::settings::FOLLOWING_SORT_POPULAR);
+        assert!(popular.contains("人気"));
+        assert!(popular.contains("Popular"));
+    }
+
+    #[test]
+    fn video_script_embeds_config() {
+        let script = video_script(true, false, true);
+        assert!(script.contains("__snsVideoConfig"));
+        assert!(script.contains("autoLoad: true"));
+        assert!(script.contains("hoverEnabled: false"));
+        assert!(script.contains("hoverAudio: true"));
+        assert!(video_script(false, false, false).contains("autoLoad: false"));
+    }
+}

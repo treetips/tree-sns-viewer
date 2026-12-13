@@ -1,0 +1,53 @@
+# rumdl configuration file
+
+[global]
+
+disable = ["MD013", "MD033"]
+
+# MD060（表の桁揃え）は既定で無効なopt-inルールなので明示的に有効化する。
+# Why not enable か: 既定のルール群を維持したまま表の整形だけを足したいため。
+extend-enable = ["MD060", "MD076"]
+
+# List of file/directory patterns to include for linting (if provided, only these will be linted)
+# 自前で管理するMarkdownをすべて対象にする（同梱スキルの文書は対象外）。
+include = [
+   "**/*.md"
+]
+
+# List of file/directory patterns to exclude from linting
+exclude = [
+    # Common directories to exclude
+    ".git",
+    ".github",
+    # 同梱しているスキルの文書は外部由来のため対象外にする。
+    ".opencode",
+    # 同梱ツールに付属する文書（upscayl/custom-models 由来）は外部由来のため対象外にする。
+    "tools",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+
+    # Specific files or patterns
+    "CHANGELOG.md",
+    "LICENSE.md",
+]
+
+respect-gitignore = true
+flavor = "gfm"
+
+[MD031]
+list-items = false
+
+[MD060]
+# 表の桁を揃える。既定の "any" は既存の書式を尊重するだけで、崩れた表を整形しない。
+# Why not "compact" か: 日本語の表はセル幅が広く、空白を詰めると列の境界が読みにくいため。
+style = "aligned"
+# MD013 を無効にしているので max-width は無限（自動で compact に落ちない）。
+# 日本語の表が途中で compact になり列幅が揃わなくなるのを避ける。
+max-width = 0
+
+[MD076]
+style = "tight"
+allow-loose-continuation = false
+

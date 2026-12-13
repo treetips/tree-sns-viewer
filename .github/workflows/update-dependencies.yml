@@ -1,0 +1,83 @@
+name: Update Dependencies
+
+on:
+  workflow_dispatch:
+  # GitHub Actions の schedule は UTC で解釈される。
+  # 日本時間（UTC+9）の月・水・金 00:00 は、前日の日・火・木 15:00 UTC になる。
+  schedule:
+    - cron: '0 15 * * 0,2,4'
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-dependencies
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+  RUST_BACKTRACE: 1
+
+jobs:
+  update:
+    name: Cargo Update
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Show Rust version
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Update Cargo.lock
+        run: cargo update
+
+      - name: Check for changes
+        id: diff
+        run: |
+          if git diff --quiet -- Cargo.lock; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "依存ライブラリの更新はありませんでした。"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff --stat -- Cargo.lock
+          fi
+
+      - name: Run clippy
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        if: steps.diff.outputs.changed == 'true'
+        run: cargo test
+
+      - name: Create pull request
+        if: steps.diff.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: update/cargo-dependencies
+          delete-branch: true
+          title: "chore: 依存ライブラリを更新"
+          commit-message: "chore: 依存ライブラリを更新"
+          body: |
+            定期実行（日本時間 月・水・金 00:00）による依存ライブラリの自動更新です。
+
+            - `cargo update` で `Cargo.lock` を更新しました。
+            - 更新前にこのワークフローで clippy とテストを実行し、通ったものだけPRを作成しています。
+            - `GITHUB_TOKEN` で作成されたPRではCIが自動起動しないため、マージ前にCIの結果を確認してください。
+
+            自動生成PRのため、内容を確認して問題なければマージしてください。

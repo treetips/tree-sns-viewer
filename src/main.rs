@@ -1,0 +1,101 @@
+#[cfg(not(target_os = "macos"))]
+compile_error!("Tree SNS Viewer は macOS のみを対象とします。");
+
+mod app_view;
+mod auto_reload;
+mod context_menu;
+mod dom_health;
+mod flowing_light;
+mod i18n;
+mod settings;
+mod settings_page;
+mod update;
+
+use std::borrow::Cow;
+
+use gpui_kit::component::TitleBar;
+use gpui_kit::{
+    px, AppContext as _, AssetSource, Bounds, Point, SharedString, Size, TaskExt as _, WindowBounds,
+};
+
+use app_view::{apply_appearance, AppView};
+use settings::Settings;
+
+const ICON_PNG: &[u8] = include_bytes!("../assets/images/icon-tree-01.png");
+
+/// アプリのアセット。GPUI Kitのアイコンカタログに、アプリアイコンを追加する。
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == "images/icon-tree-01.png" {
+            return Ok(Some(Cow::Borrowed(ICON_PNG)));
+        }
+        gpui_kit::assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::AllAssets.list(path)?;
+        if "images/icon-tree-01.png".starts_with(path) {
+            paths.push("images/icon-tree-01.png".into());
+        }
+        Ok(paths)
+    }
+}
+
+fn set_dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    // SAFETY: `ICON_PNG` は静的なバイト列で、`initWithBytes:length:` はデータを複製する。
+    let data = unsafe {
+        NSData::initWithBytes_length(
+            NSData::alloc(),
+            ICON_PNG.as_ptr().cast::<std::ffi::c_void>(),
+            ICON_PNG.len(),
+        )
+    };
+    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    let application = NSApplication::sharedApplication(main_thread);
+    // SAFETY: AppKit へはメインスレッドからアクセスしている。
+    unsafe {
+        application.setApplicationIconImage(Some(&icon));
+    }
+}
+
+fn main() {
+    gpui_kit::application().with_assets(AppAssets).run(|cx| {
+        gpui_kit::init(cx);
+        if cfg!(debug_assertions) {
+            set_dock_icon();
+        }
+
+        let settings = Settings::load();
+        let lang = settings.resolved_lang();
+        apply_appearance(&settings, cx);
+
+        let (window_width, window_height) = settings.window_size().unwrap_or((1024.0, 760.0));
+        let mut options = TitleBar::window_options();
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds {
+            origin: Point::new(px(120.0), px(80.0)),
+            size: Size {
+                width: px(window_width),
+                height: px(window_height),
+            },
+        }));
+        let mut title_options = TitleBar::title_bar_options();
+        title_options.title = Some(lang.pick("SNSビューアー", "SNS Viewer").into());
+        options.titlebar = Some(title_options);
+
+        gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| AppView::new(window, cx))
+        })
+        .detach_and_log_err(cx);
+    });
+}

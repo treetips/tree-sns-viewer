@@ -1,0 +1,30 @@
+name: CI Auto Rerun
+
+# CIとReleaseのジョブがランナー不足等でキャンセルされた場合に自動で再実行する。
+# キャンセルが続く場合は最大5回まで再実行する（再実行のたびに当ワークフローが起動する）。
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  rerun:
+    name: キャンセルされた実行を再実行
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' &&
+      github.event.workflow_run.run_attempt < 5 &&
+      (github.event.workflow_run.name == 'Release' ||
+       github.event.workflow_run.event != 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 実行を再実行する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh run rerun "$RUN_ID" --repo "$REPO" --failed
