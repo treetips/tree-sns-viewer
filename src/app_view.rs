@@ -5,13 +5,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme, Icon, IconName, Theme, ThemeMode, TitleBar, WindowExt,
+    h_flex, v_flex, window_corner_radii, ActiveTheme, Icon, IconName, InteractiveElementExt as _,
+    Theme, ThemeMode, WindowExt, TITLE_BAR_HEIGHT,
 };
 use gpui_kit::TaskExt as _;
 use gpui_kit::{
     div, px, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, Entity,
-    FocusHandle, Focusable, IntoElement, ParentElement as _, Point, Render, Size, Styled as _,
-    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, Size, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowOptions,
 };
 use gpui_webview::WebView;
 
@@ -812,19 +814,24 @@ impl AppView {
         }
     }
 
-    fn open_settings(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_at(SettingsSection::General, cx);
+    fn open_settings(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsSection::General, window, cx);
     }
 
-    fn open_about(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_at(SettingsSection::About, cx);
+    fn open_about(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(SettingsSection::About, window, cx);
     }
 
     /// 設定画面を独立したウィンドウで開く。
     ///
     /// メインウィンドウが縦長で横幅が狭い場合も、ダイアログのサイズ制約を受けずに
     /// 設定画面全体を表示できる。すでに開いている場合は前面に出してセクションを切り替える。
-    fn open_settings_at(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+    fn open_settings_at(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 前回作成したウィンドウのハンドル・ページが揃っていれば取り込む。
         // (ハンドルはウィンドウ生成時に共有スロットへ入り、完了タスクの結果には依存しない)
         if let Some(slot) = &self.settings_page_slot {
@@ -863,14 +870,18 @@ impl AppView {
             .settings
             .settings_window_size()
             .unwrap_or((980.0, 640.0));
+        // Why not 固定原点か: メインウィンドウがサブ側にあるときに設定画面まで
+        // メインディスプレイへ開いて見えなくなるため、同じディスプレイの中央に開く。
+        let display_id = window.display(cx).map(|display| display.id());
+        let size = Size {
+            width: px(settings_width),
+            height: px(settings_height),
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: Point::new(px(160.0), px(100.0)),
-                size: Size {
-                    width: px(settings_width),
-                    height: px(settings_height),
-                },
-            })),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                display_id, size, cx,
+            ))),
+            display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(lang.pick("設定", "Settings").into()),
                 appears_transparent: false,
@@ -1282,31 +1293,59 @@ impl Render for AppView {
             self.note_window_size(current, AppSettings::set_window_size, size, cx);
         }
         let lang = self.lang();
+        let radii = window_corner_radii(window, cx);
         v_flex()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                TitleBar::new().child(div().flex_1()).child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(self.update_pill(cx))
-                        .child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .icon(IconName::Settings)
-                                .tooltip(lang.pick("設定", "Settings"))
-                                .on_click(cx.listener(Self::open_settings)),
-                        )
-                        .child(
-                            Button::new("open-about")
-                                .ghost()
-                                .icon(IconName::Info)
-                                .tooltip("About")
-                                .on_click(cx.listener(Self::open_about)),
-                        ),
-                ),
+                div()
+                    .id("app-title-bar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(TITLE_BAR_HEIGHT)
+                    .pl(px(80.))
+                    .rounded_tl(radii.top_left)
+                    .rounded_tr(radii.top_right)
+                    .border_b_1()
+                    .border_color(cx.theme().title_bar_border)
+                    .bg(cx.theme().title_bar)
+                    // Why not gpui-component の TitleBar か: mouse_move で
+                    // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
+                    // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        if !window.default_prevented() {
+                            window.start_window_move();
+                        }
+                    })
+                    .on_double_click(|_, window, _| {
+                        if !window.default_prevented() {
+                            window.titlebar_double_click();
+                        }
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(self.update_pill(cx))
+                            .child(
+                                Button::new("open-settings")
+                                    .ghost()
+                                    .icon(IconName::Settings)
+                                    .tooltip(lang.pick("設定", "Settings"))
+                                    .on_click(cx.listener(Self::open_settings)),
+                            )
+                            .child(
+                                Button::new("open-about")
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .tooltip("About")
+                                    .on_click(cx.listener(Self::open_about)),
+                            ),
+                    ),
             )
             .child(h_flex().flex_1().min_w_0().h_full().children(
                 self.columns.iter().enumerate().map(|(index, pane)| {
