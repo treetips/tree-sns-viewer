@@ -126,6 +126,24 @@ impl AppView {
         }
         crate::key_equivalent::install();
         crate::context_menu::install();
+        // Why not 列ごとの要素ハンドラか: フォーカス中のWebViewのアクション配送が
+        // 祖先要素まで届かないため、グローバルハンドラでフォーカス中の列を特定する。
+        let weak_for_undo = cx.weak_entity();
+        App::on_action(cx, move |_: &gpui_kit::base::input::Undo, cx: &mut App| {
+            cx.stop_propagation();
+            let weak = weak_for_undo.clone();
+            cx.defer(move |cx| {
+                Self::perform_focused_page_edit_command(&weak, cx, objc2::sel!(undo:));
+            });
+        });
+        let weak_for_redo = cx.weak_entity();
+        App::on_action(cx, move |_: &gpui_kit::base::input::Redo, cx: &mut App| {
+            cx.stop_propagation();
+            let weak = weak_for_redo.clone();
+            cx.defer(move |cx| {
+                Self::perform_focused_page_edit_command(&weak, cx, objc2::sel!(redo:));
+            });
+        });
 
         let next_column_id = columns.len() as u64;
         let mut view = Self {
@@ -1307,6 +1325,67 @@ impl Render for AppView {
 }
 
 impl AppView {
+    /// ページ側の編集コマンド（取り消し・やり直し）をWKWebViewへ送る。
+    ///
+    /// Why not キーイベントをそのまま届けるか: WKWebViewはCmd+Zのキー入力だけでは
+    /// 取り消しを実行しないため、標準の編集セレクタを直接送る。
+    fn perform_focused_page_edit_command(
+        weak: &WeakEntity<Self>,
+        cx: &mut App,
+        command: objc2::runtime::Sel,
+    ) {
+        let Some(view) = weak.upgrade() else {
+            return;
+        };
+        let focused = cx.windows().iter().find_map(|handle| {
+            handle
+                .update(cx, |_, window, cx| window.focused(cx))
+                .ok()
+                .flatten()
+        });
+        let Some(focused) = focused else {
+            return;
+        };
+        view.update(cx, |view, cx| {
+            if let Some(pane) = view
+                .columns
+                .iter()
+                .find(|pane| pane.webview.read(cx).focus_handle(cx) == focused)
+            {
+                let webview = pane.webview.clone();
+                Self::perform_page_edit_command(&webview, cx, command);
+            }
+        });
+    }
+
+    fn perform_page_edit_command(
+        _webview: &Entity<WebView>,
+        _cx: &mut Context<Self>,
+        command: objc2::runtime::Sel,
+    ) {
+        use objc2::runtime::Bool;
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        thread_local! {
+            static IN_PERFORM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        IN_PERFORM.with(|in_perform| {
+            if in_perform.replace(true) {
+                return;
+            }
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            let app: *mut objc2::runtime::AnyObject =
+                &*app as *const objc2_app_kit::NSApplication as *mut objc2::runtime::AnyObject;
+            // SAFETY: 宛先なしで送るとフォーカス中の要素からレスポンダチェーンを辿る。
+            // WKWebView自体はundo:に応答しないため、内部のエディタへ届く経路で送る。
+            // GPUIビューへ戻ってきた場合は再送しないようガードしている。
+            let _: Bool = unsafe {
+                objc2::msg_send![app, sendAction: command, to: std::ptr::null::<objc2::runtime::AnyObject>(), from: std::ptr::null::<objc2::runtime::AnyObject>()]
+            };
+            in_perform.set(false);
+        });
+    }
     fn update_pill(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         if self.update_pill_dismissed {
             return div().into_any_element();

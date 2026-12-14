@@ -84,6 +84,8 @@ fn main() {
             gpui_kit::KeyBinding::new("cmd-x", gpui_kit::base::input::Cut, None),
             gpui_kit::KeyBinding::new("cmd-v", gpui_kit::base::input::Paste, None),
             gpui_kit::KeyBinding::new("cmd-a", gpui_kit::base::input::SelectAll, None),
+            gpui_kit::KeyBinding::new("cmd-z", gpui_kit::base::input::Undo, None),
+            gpui_kit::KeyBinding::new("cmd-shift-z", gpui_kit::base::input::Redo, None),
         ]);
         if cfg!(debug_assertions) {
             set_dock_icon();
@@ -92,7 +94,7 @@ fn main() {
         let settings = Settings::load();
         let lang = settings.resolved_lang();
         apply_appearance(&settings, cx);
-        // Cmd+Qとアプリメニューの終了項目から終了できるようにする。
+        // Cmd+Qとアプリメニューの終了項目・編集メニューから終了と編集コマンドを使えるようにする。
         // Why not メニュー項目だけか: WebViewにフォーカスがあるときはキー等価の走査が
         // GPUIビューにも届くため、キー割り当てと両方置くことで確実に終了できる。
         cx.on_action(|_: &Quit, cx: &mut gpui_kit::App| cx.quit());
@@ -100,18 +102,10 @@ fn main() {
         cx.set_menus([
             gpui_kit::Menu::new("Tree SNS Viewer")
                 .items([gpui_kit::MenuItem::action(lang.pick("終了", "Quit"), Quit)]),
+            // Why not 取り消し・やり直しも置くか: これらはGPUIアクション経由で処理され、
+            // WebView側に対応するハンドラが無いためCmd+Zが握りつぶされる。置かずに
+            // WebView側の標準処理へ任せる。
             gpui_kit::Menu::new(lang.pick("編集", "Edit")).items([
-                gpui_kit::MenuItem::os_action(
-                    lang.pick("取り消し", "Undo"),
-                    gpui_kit::base::input::Undo,
-                    gpui_kit::OsAction::Undo,
-                ),
-                gpui_kit::MenuItem::os_action(
-                    lang.pick("やり直し", "Redo"),
-                    gpui_kit::base::input::Redo,
-                    gpui_kit::OsAction::Redo,
-                ),
-                gpui_kit::MenuItem::separator(),
                 gpui_kit::MenuItem::os_action(
                     lang.pick("切り取り", "Cut"),
                     gpui_kit::base::input::Cut,
