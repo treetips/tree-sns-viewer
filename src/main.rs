@@ -7,6 +7,7 @@ mod context_menu;
 mod dom_health;
 mod flowing_light;
 mod i18n;
+mod key_equivalent;
 mod settings;
 mod settings_page;
 mod update;
@@ -22,6 +23,8 @@ use app_view::{apply_appearance, AppView};
 use settings::Settings;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/images/icon-tree-01.png");
+
+gpui_kit::actions!(tree_sns_viewer, [Quit]);
 
 /// アプリのアセット。GPUI Kitのアイコンカタログに、アプリアイコンを追加する。
 struct AppAssets;
@@ -70,6 +73,7 @@ fn set_dock_icon() {
 }
 
 fn main() {
+    key_equivalent::install();
     gpui_kit::application().with_assets(AppAssets).run(|cx| {
         gpui_kit::init(cx);
         // Why not 入力欄向けの割り当てだけに任せるか: あの割り当ては入力欄の文脈がある前提で、
@@ -88,6 +92,48 @@ fn main() {
         let settings = Settings::load();
         let lang = settings.resolved_lang();
         apply_appearance(&settings, cx);
+        // Cmd+Qとアプリメニューの終了項目から終了できるようにする。
+        // Why not メニュー項目だけか: WebViewにフォーカスがあるときはキー等価の走査が
+        // GPUIビューにも届くため、キー割り当てと両方置くことで確実に終了できる。
+        cx.on_action(|_: &Quit, cx: &mut gpui_kit::App| cx.quit());
+        cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus([
+            gpui_kit::Menu::new("Tree SNS Viewer")
+                .items([gpui_kit::MenuItem::action(lang.pick("終了", "Quit"), Quit)]),
+            gpui_kit::Menu::new(lang.pick("編集", "Edit")).items([
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("取り消し", "Undo"),
+                    gpui_kit::base::input::Undo,
+                    gpui_kit::OsAction::Undo,
+                ),
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("やり直し", "Redo"),
+                    gpui_kit::base::input::Redo,
+                    gpui_kit::OsAction::Redo,
+                ),
+                gpui_kit::MenuItem::separator(),
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("切り取り", "Cut"),
+                    gpui_kit::base::input::Cut,
+                    gpui_kit::OsAction::Cut,
+                ),
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("コピー", "Copy"),
+                    gpui_kit::base::input::Copy,
+                    gpui_kit::OsAction::Copy,
+                ),
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("ペースト", "Paste"),
+                    gpui_kit::base::input::Paste,
+                    gpui_kit::OsAction::Paste,
+                ),
+                gpui_kit::MenuItem::os_action(
+                    lang.pick("すべて選択", "Select All"),
+                    gpui_kit::base::input::SelectAll,
+                    gpui_kit::OsAction::SelectAll,
+                ),
+            ]),
+        ]);
 
         let (window_width, window_height) = settings.window_size().unwrap_or((1024.0, 760.0));
         let mut options = TitleBar::window_options();
