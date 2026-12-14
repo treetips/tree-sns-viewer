@@ -124,6 +124,7 @@ impl AppView {
                 last_auto_reload_at: Instant::now(),
             });
         }
+        crate::key_equivalent::install();
         crate::context_menu::install();
 
         let next_column_id = columns.len() as u64;
