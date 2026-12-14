@@ -138,6 +138,8 @@ fn main() {
                 height: px(window_height),
             },
         }));
+        // ドラッグはアプリ自身が担う（既定）。カスタムタイトルバーがmouseDownで
+        // start_window_moveを呼ぶため、AppKitネイティブのドラッグとは二重にしない。
         let mut title_options = TitleBar::title_bar_options();
         title_options.title = Some(lang.pick("SNSビューアー", "SNS Viewer").into());
         options.titlebar = Some(title_options);
