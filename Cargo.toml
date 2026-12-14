@@ -6,12 +6,12 @@ description = "macOS desktop app to view X (x.com) timeline with automatic reloa
 license = "LicenseRef-Proprietary"
 
 [dependencies]
-gpui-kit = { version = "0.13.0", features = ["gpui-fast"] }
-gpui-webview = { version = "0.13.0", features = ["gpui-fast"] }
+gpui-kit = { version = "1.0", features = ["gpui-fast"] }
+gpui-webview = { version = "1.0", features = ["gpui-fast"] }
 wry = "0.57.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
