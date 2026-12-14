@@ -560,7 +560,19 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
   }}
   window.__snsVideoInstalled = true;
   let hovered = null;
-  const findVideo = (target) => {{
+  let pointerX = -1;
+  let pointerY = -1;
+  let lastHoverSearchAt = 0;
+  const videoContainsPoint = (video, clientX, clientY) => {{
+    const rect = video.getBoundingClientRect();
+    return (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
+  }};
+  const findVideo = (target, clientX, clientY) => {{
     if (!(target instanceof Element)) {{
       return null;
     }}
@@ -572,14 +584,12 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       return direct;
     }}
     let node = target;
-    for (let depth = 0; depth < 6 && node; depth++) {{
-      node = node.parentElement;
-      if (!node) {{
-        break;
-      }}
-      const found = node.querySelector && node.querySelector('video');
-      if (found) {{
-        return found;
+    for (let depth = 0; depth < 12 && node; depth++) {{
+      const videos = node.querySelectorAll ? node.querySelectorAll('video') : [];
+      for (const video of videos) {{
+        if (videoContainsPoint(video, clientX, clientY)) {{
+          return video;
+        }}
       }}
       if (
         node.tagName === 'ARTICLE' ||
@@ -587,6 +597,7 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       ) {{
         break;
       }}
+      node = node.parentElement;
     }}
     return null;
   }};
@@ -600,22 +611,28 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
     );
   }};
   document.addEventListener('mouseover', (event) => {{
-    const video = findVideo(event.target);
-    if (video) {{
-      hovered = video;
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    hovered = findVideo(event.target, event.clientX, event.clientY);
+  }}, true);
+  document.addEventListener('pointermove', (event) => {{
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    if (!hovered || !videoContainsPoint(hovered, event.clientX, event.clientY)) {{
+      const now = Date.now();
+      if (now - lastHoverSearchAt >= 80) {{
+        lastHoverSearchAt = now;
+        hovered = findVideo(event.target, event.clientX, event.clientY);
+      }}
     }}
   }}, true);
   document.addEventListener('mouseout', (event) => {{
-    if (
-      hovered &&
-      !hovered.contains(event.relatedTarget) &&
-      findVideo(event.relatedTarget) !== hovered
-    ) {{
+    if (hovered && !event.relatedTarget) {{
       hovered = null;
     }}
   }}, true);
   document.addEventListener('click', (event) => {{
-    const video = findVideo(event.target);
+    const video = findVideo(event.target, event.clientX, event.clientY);
     if (video) {{
       video.__snsUserPlayUntil = Date.now() + 15000;
     }}
@@ -630,7 +647,8 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       if ((video.__snsUserPlayUntil || 0) > Date.now()) {{
         return;
       }}
-      const isHovered = video === hovered;
+      const isHovered =
+        video === hovered && pointerX >= 0 && videoContainsPoint(video, pointerX, pointerY);
       let shouldPlay = false;
       let muted = true;
       if (isHovered && config.hoverEnabled) {{
@@ -771,5 +789,8 @@ mod tests {
         assert!(script.contains("hoverEnabled: false"));
         assert!(script.contains("hoverAudio: true"));
         assert!(video_script(false, false, false).contains("autoLoad: false"));
+        // ホバー判定は post 全体でなく動画の矩形内に限定する
+        assert!(script.contains("videoContainsPoint"));
+        assert!(script.contains("hovered = findVideo(event.target, event.clientX, event.clientY)"));
     }
 }
