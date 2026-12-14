@@ -2,6 +2,10 @@
 
 WEBサイト上のSNSに対して、最新を自動読み込みしたりするビューアーです。
 
+![トップ](./docs/images/app-image-01.png)
+
+![設定](./docs/images/app-image-02.png)
+
 ## 対象OS
 
 | OS      | サポート     |
