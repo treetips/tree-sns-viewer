@@ -22,11 +22,11 @@ use crate::auto_reload::{
     select_home_tab_script_for, video_script,
 };
 use crate::i18n::Lang;
-use crate::settings::{font_size_px, Settings as AppSettings, SnsService};
+use crate::settings::{webview_zoom, Settings as AppSettings, SnsService};
 use crate::settings_page::{SettingsPage, SettingsSection};
 use crate::update::{self, UpdateInfo};
 
-/// 外観モードと文字サイズを現在の設定でテーマへ反映する。
+/// 外観モードを現在の設定でテーマへ反映する。
 pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
     let mode = match settings.appearance_index() {
         1 => ThemeMode::Light,
@@ -34,10 +34,6 @@ pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
         _ => ThemeMode::from(cx.window_appearance()),
     };
     Theme::change(mode, None, cx);
-    let size = font_size_px(settings.font_size_index());
-    Theme::update(cx, |theme| {
-        theme.font_size = px(size);
-    });
 }
 
 fn resolved_theme_mode(settings: &AppSettings, cx: &App) -> ThemeMode {
@@ -169,6 +165,7 @@ impl AppView {
         };
         apply_appearance(&view.settings, cx);
         view.apply_webview_theme(cx);
+        view.apply_webview_zoom(cx);
         view.start_auto_reload(cx);
         update::cleanup_backups();
         view.check_for_updates(cx);
@@ -304,6 +301,17 @@ impl AppView {
             let webview = pane.webview.clone();
             webview.update(cx, |view, _| {
                 let _ = view.set_theme(theme);
+            });
+        }
+    }
+
+    /// 文字サイズ設定をX・BlueskyのWebViewページに拡大率として反映する。
+    fn apply_webview_zoom(&self, cx: &mut App) {
+        let zoom = webview_zoom(self.settings.text_size());
+        for pane in &self.columns {
+            let webview = pane.webview.clone();
+            webview.update(cx, |view, _| {
+                let _ = view.set_zoom(zoom);
             });
         }
     }
@@ -610,13 +618,13 @@ impl AppView {
         self.notify_settings_page(cx);
     }
 
-    pub(crate) fn set_font_size_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index == self.settings.font_size_index() {
+    pub(crate) fn set_text_size(&mut self, level: usize, cx: &mut Context<Self>) {
+        if level == self.settings.text_size() {
             return;
         }
-        self.settings.set_font_size_index(index);
+        self.settings.set_text_size(level);
         self.save_settings();
-        apply_appearance(&self.settings, cx);
+        self.apply_webview_zoom(cx);
         cx.notify();
         self.notify_settings_page(cx);
     }
@@ -755,6 +763,7 @@ impl AppView {
             last_auto_reload_at: Instant::now(),
         });
         self.apply_webview_theme(cx);
+        self.apply_webview_zoom(cx);
         self.save_settings();
         self.start_auto_reload(cx);
         cx.notify();
@@ -784,6 +793,7 @@ impl AppView {
             last_auto_reload_at: Instant::now(),
         };
         self.apply_webview_theme(cx);
+        self.apply_webview_zoom(cx);
         self.save_settings();
         self.start_auto_reload(cx);
         cx.notify();

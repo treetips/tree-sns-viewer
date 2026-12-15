@@ -8,6 +8,7 @@ use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
 use gpui_kit::component::link::Link;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
@@ -76,6 +77,7 @@ pub struct SettingsPage {
     bsky_periodic_interval_input: Entity<InputState>,
     column_selects: Vec<Entity<SelectState<Vec<SharedString>>>>,
     column_subscriptions: Vec<Subscription>,
+    text_size_slider: Entity<SliderState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -219,6 +221,29 @@ impl SettingsPage {
             crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
         );
 
+        let text_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(crate::settings::MIN_TEXT_SIZE as f32)
+                .max(crate::settings::MAX_TEXT_SIZE as f32)
+                .step(1.0)
+                .default_value(initial_settings.text_size() as f32)
+        });
+        let text_size_subscription = cx.subscribe_in(
+            &text_size_slider,
+            window,
+            |this, _, event: &SliderEvent, _, cx| {
+                let level = match event {
+                    SliderEvent::Change(SliderValue::Single(value))
+                    | SliderEvent::Release(SliderValue::Single(value)) => *value,
+                    _ => return,
+                };
+                if let Some(view) = this.app.upgrade() {
+                    view.update(cx, |view, cx| {
+                        view.set_text_size(level.round() as usize, cx)
+                    });
+                }
+            },
+        );
         let language_subscription = cx.subscribe_in(
             &language_select,
             window,
@@ -275,7 +300,9 @@ impl SettingsPage {
             bsky_periodic_interval_input,
             column_selects,
             column_subscriptions,
+            text_size_slider,
             _subscriptions: vec![
+                text_size_subscription,
                 language_subscription,
                 x_interval_subscription,
                 x_periodic_subscription,
@@ -660,21 +687,32 @@ impl SettingsPage {
                     ))
                     .child(setting_row(
                         lang.pick("文字の大きさ", "Font size"),
-                        RadioGroup::horizontal("font-scale")
-                            .children([
-                                lang.pick("小さい", "Small"),
-                                lang.pick("標準", "Standard"),
-                                lang.pick("大きい", "Large"),
-                            ])
-                            .selected_index(Some(settings.font_size_index()))
-                            .on_change(cx.listener(|this, index, _, cx| {
-                                if let Some(view) = this.app.upgrade() {
-                                    let index = *index;
-                                    view.update(cx, |view, cx| {
-                                        view.set_font_size_index(index, cx)
-                                    });
-                                }
-                            })),
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(Slider::new(&self.text_size_slider))
+                                    .child(
+                                        div()
+                                            .w(px(24.0))
+                                            .flex_shrink_0()
+                                            .text_sm()
+                                            .child(settings.text_size().to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(lang.pick(
+                                        "1（小）〜5（大）、標準は3です。X・Blueskyの表示に反映されます。",
+                                        "1 (small) to 5 (large), standard is 3. Applies to X and Bluesky pages.",
+                                    )),
+                            ),
                         None,
                     )),
             )

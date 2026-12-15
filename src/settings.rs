@@ -17,8 +17,11 @@ pub struct Settings {
     appearance_index: usize,
     #[serde(default = "default_language_index")]
     language_index: usize,
-    #[serde(default = "default_font_size_index")]
-    font_size_index: usize,
+    #[serde(default)]
+    text_size: Option<usize>,
+    /// 旧3段階の文字サイズ設定。読み込み時に5段階へ移行し、保存はしない。
+    #[serde(default, rename = "font_size_index", skip_serializing)]
+    legacy_font_size_index: Option<usize>,
     #[serde(default)]
     window_width: Option<f32>,
     #[serde(default)]
@@ -252,9 +255,12 @@ fn default_language_index() -> usize {
     1
 }
 
-fn default_font_size_index() -> usize {
-    1
-}
+/// 文字サイズの最小値。
+pub const MIN_TEXT_SIZE: usize = 1;
+/// 文字サイズの最大値。
+pub const MAX_TEXT_SIZE: usize = 5;
+/// 文字サイズの標準値。
+pub const DEFAULT_TEXT_SIZE: usize = 3;
 
 /// ホームタブの選択肢。おすすめ。
 pub const HOME_TAB_FOR_YOU: usize = 0;
@@ -290,12 +296,19 @@ fn clamp_index(index: usize) -> usize {
     index.min(2)
 }
 
-/// 文字サイズの選択肢に対応するフォントサイズ（px）。
-pub fn font_size_px(font_size_index: usize) -> f32 {
-    match font_size_index {
-        0 => 14.0,
-        2 => 18.0,
-        _ => 16.0,
+/// 文字サイズの段階を範囲内に丸める。
+pub fn clamp_text_size(level: usize) -> usize {
+    level.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE)
+}
+
+/// 文字サイズの段階に対応するWebViewのページ拡大率。標準（3）は等倍。
+pub fn webview_zoom(level: usize) -> f64 {
+    match clamp_text_size(level) {
+        1 => 0.8,
+        2 => 0.9,
+        3 => 1.0,
+        4 => 1.1,
+        _ => 1.2,
     }
 }
 
@@ -330,7 +343,8 @@ impl Default for Settings {
             bluesky: PlatformSettings::default(),
             appearance_index: 0,
             language_index: default_language_index(),
-            font_size_index: default_font_size_index(),
+            text_size: Some(DEFAULT_TEXT_SIZE),
+            legacy_font_size_index: None,
             window_width: None,
             window_height: None,
             settings_window_width: None,
@@ -428,12 +442,27 @@ impl Settings {
         self.language().resolved()
     }
 
-    pub fn font_size_index(&self) -> usize {
-        self.font_size_index
+    /// 文字サイズの段階（1: 最小、3: 標準、5: 最大）。
+    pub fn text_size(&self) -> usize {
+        clamp_text_size(self.text_size.unwrap_or(DEFAULT_TEXT_SIZE))
     }
 
-    pub fn set_font_size_index(&mut self, index: usize) {
-        self.font_size_index = clamp_index(index);
+    pub fn set_text_size(&mut self, level: usize) {
+        self.text_size = Some(clamp_text_size(level));
+    }
+
+    /// 旧3段階の設定を5段階へ移行する。既存の新設定があれば範囲内に丸める。
+    fn normalize_text_size(&mut self) {
+        self.text_size = Some(match self.text_size {
+            Some(level) => clamp_text_size(level),
+            None => match self.legacy_font_size_index {
+                Some(0) => 2,
+                Some(2) => 4,
+                Some(_) => DEFAULT_TEXT_SIZE,
+                None => DEFAULT_TEXT_SIZE,
+            },
+        });
+        self.legacy_font_size_index = None;
     }
 
     /// Xのデフォルト表示タブ（0: おすすめ、1: フォロー中）。
@@ -489,7 +518,7 @@ impl Settings {
         settings.normalize_columns();
         settings.appearance_index = clamp_index(settings.appearance_index);
         settings.language_index = clamp_index(settings.language_index);
-        settings.font_size_index = clamp_index(settings.font_size_index);
+        settings.normalize_text_size();
         if let Some((w, h)) = settings.window_size() {
             settings.window_width = Some(w);
             settings.window_height = Some(h);
@@ -692,7 +721,7 @@ mod tests {
         let settings = Settings::default();
         assert_eq!(settings.appearance_index(), 0);
         assert_eq!(settings.language_index(), 1);
-        assert_eq!(settings.font_size_index(), 1);
+        assert_eq!(settings.text_size(), DEFAULT_TEXT_SIZE);
         assert!(x_platform(&settings).hover_preview_enabled());
         assert!(!x_platform(&settings).hover_preview_audio_enabled());
         assert!(!x_platform(&settings).video_auto_load_enabled());
@@ -707,16 +736,20 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
         std::fs::write(
             &path,
-            "{ \"appearance_index\": 9, \"language_index\": 9, \"font_size_index\": 9 }",
+            "{ \"appearance_index\": 9, \"language_index\": 9, \"text_size\": 9 }",
         )
         .expect("write settings");
         let settings = Settings::load_from(&path);
         assert_eq!(settings.appearance_index(), 2);
         assert_eq!(settings.language_index(), 2);
-        assert_eq!(settings.font_size_index(), 2);
+        assert_eq!(settings.text_size(), MAX_TEXT_SIZE);
         let mut settings = Settings::default();
         settings.set_appearance_index(99);
         assert_eq!(settings.appearance_index(), 2);
+        settings.set_text_size(99);
+        assert_eq!(settings.text_size(), MAX_TEXT_SIZE);
+        settings.set_text_size(0);
+        assert_eq!(settings.text_size(), MIN_TEXT_SIZE);
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
@@ -871,10 +904,27 @@ mod tests {
     }
 
     #[test]
-    fn font_size_px_maps_indices() {
-        assert_eq!(font_size_px(0), 14.0);
-        assert_eq!(font_size_px(1), 16.0);
-        assert_eq!(font_size_px(2), 18.0);
-        assert_eq!(font_size_px(99), 16.0);
+    fn text_size_is_clamped_and_migrates_legacy_index() {
+        let path = temp_settings_path("legacy-text-size");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"font_size_index\": 0 }").expect("write settings");
+        assert_eq!(Settings::load_from(&path).text_size(), 2);
+        std::fs::write(&path, "{ \"font_size_index\": 1 }").expect("write settings");
+        assert_eq!(Settings::load_from(&path).text_size(), DEFAULT_TEXT_SIZE);
+        std::fs::write(&path, "{ \"font_size_index\": 2 }").expect("write settings");
+        assert_eq!(Settings::load_from(&path).text_size(), 4);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn webview_zoom_maps_levels() {
+        assert_eq!(webview_zoom(1), 0.8);
+        assert_eq!(webview_zoom(2), 0.9);
+        assert_eq!(webview_zoom(3), 1.0);
+        assert_eq!(webview_zoom(4), 1.1);
+        assert_eq!(webview_zoom(5), 1.2);
+        assert_eq!(webview_zoom(99), 1.2);
     }
 }
