@@ -162,6 +162,71 @@ const tabIsExpanded = (el) => {
     el.querySelector && el.querySelector('[aria-expanded="true"]')
   );
 };
+const TAB_DROPDOWN_STYLE_ID = '__snsTabDropdownHidden';
+const TAB_DROPDOWN_SELECTOR =
+  '[role="menu"], [role="listbox"], [role="menuitemradio"], [role="menuitem"], [role="option"], [data-radix-popper-content-wrapper], [data-testid="Dropdown"]';
+const setTabDropdownHidden = (hidden) => {
+  const style = document.getElementById(TAB_DROPDOWN_STYLE_ID);
+  if (!hidden) {
+    if (style) {
+      style.remove();
+    }
+    return;
+  }
+  if (style) {
+    return;
+  }
+  const nextStyle = document.createElement('style');
+  nextStyle.id = TAB_DROPDOWN_STYLE_ID;
+  nextStyle.textContent =
+    TAB_DROPDOWN_SELECTOR + ' { visibility: hidden !important; opacity: 0 !important; }';
+  (document.head || document.documentElement).appendChild(nextStyle);
+};
+const blurTab = (el) => {
+  if (!el) {
+    return;
+  }
+  const active = document.activeElement;
+  if (
+    active &&
+    active !== document.body &&
+    (active === el || (el.contains && el.contains(active)))
+  ) {
+    if (active.blur) {
+      active.blur();
+    }
+  }
+  if (el.blur) {
+    el.blur();
+  }
+};
+const clickTabQuietly = (el) => {
+  if (!el) {
+    return;
+  }
+  setTabDropdownHidden(true);
+  el.click();
+  blurTab(el);
+};
+const restoreTabDropdownAfterClose = (tab) => {
+  if (!document.getElementById(TAB_DROPDOWN_STYLE_ID)) {
+    return;
+  }
+  const startedAt = Date.now();
+  const check = () => {
+    const menuOpen = !!document.querySelector(TAB_DROPDOWN_SELECTOR);
+    if (!tabIsExpanded(tab) && !menuOpen) {
+      setTabDropdownHidden(false);
+      return;
+    }
+    if (Date.now() - startedAt > 2000) {
+      setTabDropdownHidden(false);
+      return;
+    }
+    setTimeout(check, 50);
+  };
+  setTimeout(check, 0);
+};
 "#;
 
 /// 先頭判定。ウィンドウだけでなくタイムライン要素のスクロールコンテナも含めて見る。
@@ -290,6 +355,7 @@ fn bluesky_auto_reload_script() -> String {
       return false;
     }
     target.click();
+    blurTab(target);
     return true;
   };
   if (clickActiveFeedTab()) {
@@ -408,7 +474,8 @@ pub fn select_home_tab_script_for(
   if (tabIsSelected(target)) {{
     return true;
   }}
-  target.click();
+  clickTabQuietly(target);
+  restoreTabDropdownAfterClose(target);
   return true;
 }})()
 "#
@@ -473,6 +540,8 @@ pub fn ads_script(show_ads: bool) -> String {
 ///
 /// フォロー中タブが選択中のときだけ、タブのメニューから指定した並び順を選ぶ。
 /// メニューが開いていなければタブをクリックして開き、aria-expanded を見て二重に開かない。
+/// 自動操作でプルダウンの展開が見えないよう、クリック前にメニュー類を一時非表示にし、
+/// メニューを閉じたことを確認してから表示へ戻す。タブクリック後はフォーカスを外す。
 /// 希望する項目の選択を確認したら完了として記録し、次回以降はクリックせずに戻る。
 /// フォロー中タブが選択されていないときは完了記録を消すため、タブへ戻った際に再適用される。
 /// 選択済みの項目を確認したときは開いたメニューを閉じる。定期実行で開いたままにしないため。
@@ -489,16 +558,27 @@ pub fn select_following_sort_script(sort_index: usize) -> String {
     script.push_str(TAB_DETECT_JS);
     script.push_str(&format!(
         r#"
+  const cleanup = () => {{
+    window.__snsFollowingSortBusy = false;
+    setTabDropdownHidden(false);
+  }};
   if (location.pathname !== '/home' && location.pathname !== '/') {{
     delete window.__snsFollowingSortAppliedFor;
+    cleanup();
     return false;
   }}
   const followingTab = findTabTarget(['フォロー中', 'Following']);
   if (!followingTab || !tabIsSelected(followingTab)) {{
     delete window.__snsFollowingSortAppliedFor;
+    cleanup();
     return false;
   }}
   if (window.__snsFollowingSortAppliedFor === {sort_index_js}) {{
+    window.__snsFollowingSortBusy = false;
+    restoreTabDropdownAfterClose(followingTab);
+    return true;
+  }}
+  if (window.__snsFollowingSortBusy) {{
     return true;
   }}
   const wanted = {labels_js};
@@ -514,22 +594,82 @@ pub fn select_following_sort_script(sort_index: usize) -> String {
       ];
       return wanted.some((label) => texts.some((text) => text === label));
     }});
-  const item = findSortItem();
-  if (item) {{
+  const finishWithSuccess = () => {{
+    window.__snsFollowingSortAppliedFor = {sort_index_js};
+    window.__snsFollowingSortBusy = false;
+    if (tabIsExpanded(followingTab)) {{
+      clickTabQuietly(followingTab);
+    }}
+    restoreTabDropdownAfterClose(followingTab);
+  }};
+  const selectItem = (item) => {{
     if (item.getAttribute('aria-checked') === 'true') {{
-      window.__snsFollowingSortAppliedFor = {sort_index_js};
-      if (tabIsExpanded(followingTab)) {{
-        followingTab.click();
-      }}
-      return true;
+      finishWithSuccess();
+      return;
     }}
     item.click();
+    blurTab(item);
+    window.__snsFollowingSortBusy = true;
+    const clickedAt = Date.now();
+    const finishAfterSelect = () => {{
+      if (!followingTab.isConnected || !tabIsSelected(followingTab)) {{
+        cleanup();
+        return;
+      }}
+      const current = findSortItem() || item;
+      if (current.getAttribute('aria-checked') === 'true') {{
+        finishWithSuccess();
+        return;
+      }}
+      if (Date.now() - clickedAt < 1000) {{
+        setTimeout(finishAfterSelect, 50);
+        return;
+      }}
+      if (tabIsExpanded(followingTab)) {{
+        clickTabQuietly(followingTab);
+        restoreTabDropdownAfterClose(followingTab);
+      }} else {{
+        setTabDropdownHidden(false);
+      }}
+      window.__snsFollowingSortBusy = false;
+    }};
+    setTimeout(finishAfterSelect, 50);
+  }};
+  const item = findSortItem();
+  if (item) {{
+    selectItem(item);
     return true;
   }}
   if (tabIsExpanded(followingTab)) {{
+    setTabDropdownHidden(false);
     return false;
   }}
-  followingTab.click();
+  clickTabQuietly(followingTab);
+  window.__snsFollowingSortBusy = true;
+  const openedAt = Date.now();
+  const verifyAfterOpen = () => {{
+    if (!followingTab.isConnected || !tabIsSelected(followingTab)) {{
+      cleanup();
+      return;
+    }}
+    const openedItem = findSortItem();
+    if (openedItem) {{
+      selectItem(openedItem);
+      return;
+    }}
+    if (Date.now() - openedAt < 1500) {{
+      setTimeout(verifyAfterOpen, 50);
+      return;
+    }}
+    if (tabIsExpanded(followingTab)) {{
+      clickTabQuietly(followingTab);
+      restoreTabDropdownAfterClose(followingTab);
+    }} else {{
+      setTabDropdownHidden(false);
+    }}
+    window.__snsFollowingSortBusy = false;
+  }};
+  setTimeout(verifyAfterOpen, 50);
   return true;
 }})()
 "#
@@ -752,6 +892,9 @@ mod tests {
         assert!(latest.contains("aria-expanded"));
         assert!(latest.contains("tabIsExpanded"));
         assert!(latest.contains("__snsFollowingSortAppliedFor"));
+        assert!(latest.contains("setTabDropdownHidden"));
+        assert!(latest.contains("clickTabQuietly"));
+        assert!(latest.contains("blurTab"));
         let popular = select_following_sort_script(crate::settings::FOLLOWING_SORT_POPULAR);
         assert!(popular.contains("人気"));
         assert!(popular.contains("Popular"));
