@@ -4,17 +4,29 @@
 
 - [Open Code Review](https://open-codereview.ai/) でレビューする。
 - 初回だけAPIキーを Keychain に登録し、`~/.opencodereview/config.json` を設定する。
+- レビューは開発者のローカルでのみ実行します。
+- APIキーはKeychainに置き、設定からは `api_key_cmd` で読みます。接続設定（プロバイダ・モデル）は各自のローカル設定に置きます。共有するのはレビュー観点とこの手順だけです。
+- `ocr` の導入は `brew install open-code-review` です。
+- 接続はカスタムプロバイダとして登録します。URLは `https://opencode.ai/inference/go/openai/v1`、プロトコルは `openai` です。`extra_headers` に `x-opencode-session` を指定します。
+
+## モデルの選定ルール
+
+1. DeepSeekのFlash系の最新バージョンの無料モデルを使う。 無料モデルは `--effort` は常に最低にしてトークン消費を抑える。
+2. DeepSeekのFlash系の最新バージョンの有料モデルを使う。 `--effort` は `high` で固定する。
+3. 他の使えるFreeモデルを順次試す。
 
 ## 運用
 
 - 疎通確認: `ocr llm test`
-- 実行: `scripts/ocr-review` 経由で `ocr review` 相当を実行する（ワークスペース、または `--from main --to <branch>` のブランチ区間）。
-  重要な内容の際は `--effort high` を付ける。
-- モデルは OpenCode Go のカタログに含まれるものだけを対象とし、現在の既定モデルを先頭に置いたうえで無料モデルを並べた優先順で探します。
-  - 実行前に `ocr llm test` で疎通確認できたモデルから順に使い、確認できなかったモデルはスキップして次の候補へ進みます。候補の順序は `scripts/ocr-review` が持ちます。
-  - 推論量は `custom_providers.opencode-go.extra_body` の `reasoning_effort: low` に固定します。
-  - モデル切り替えと推論量の設定は一時的なものとし、レビュー完了後は元の設定へ戻します。
-- レビュー対象はRust関連のみです。
+  - 403を返す場合は、OpenCode Goのコンソールでモデルの提供状況を確認します。
+- 実行: `ocr review`（ワークスペース）、`ocr review --from main --to <branch>`（ブランチ区間）
+  重要な内容の際は `--effort high` を付けます。
+- レビュー対象はRust関連のみで、`.md` 等のドキュメントは不要。
+  - `ocr` はMarkdownをレビューしない（`unsupported_ext`）。ドキュメントだけの変更では指摘が0件になる。
 - レビューはPR作成前に実行する。
-  - 指摘は必要かどうかを検討してから適用します。
+  - 指摘は必要なものだけを適用します。
 - レビュー観点は `.opencodereview/rule.json` で共有。観点を変える場合はすぐに確認する。
+
+## レビュー結果
+
+- レビュー時にログファイルや結果ディレクトリは作らない。指摘への対応はコミットに反映する。
