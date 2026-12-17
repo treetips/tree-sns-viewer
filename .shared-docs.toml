@@ -1,0 +1,7 @@
+# tree-shared-rules の同期設定（sync.sh の入力）
+stack = "gpui"
+review_lang = "Rust"
+has_betterleaks = "false"
+has_label_pr = "true"
+has_auto_assign = "true"
+has_tools = "false"
