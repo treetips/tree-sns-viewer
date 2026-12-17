@@ -36,7 +36,7 @@ env:
 
 jobs:
   verify:
-    name: Lint, Test & Build
+    name: Build & Test
     runs-on: macos-latest
 
     steps:
