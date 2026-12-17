@@ -26,12 +26,12 @@ jobs:
       - name: Lint Markdown
         uses: rvben/rumdl@v0
         with:
-          version: '0.3.2'
+          version: '0.4.2'
           report-type: annotations
 
       # フォーマット崩れ（`rumdl fmt` で変わる差分の有無）も検査する。
       - name: Check formatting
         uses: rvben/rumdl@v0
         with:
-          version: '0.3.2'
+          version: '0.4.2'
           command: fmt-check

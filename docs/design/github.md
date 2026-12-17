@@ -12,11 +12,26 @@ Git の操作に関するルールは [Git運用ルール](./git.md) を参照�
 
 - PRタイトルも Conventional Commits 形式を推奨する（例: `feat: 変換結果のサマリーを固定表示`）。
 - PRラベルはリリースノートの自動分類（`.github/release.yml`）に使います。
+- ラベルはPRタイトルのConventional Commits接頭辞から `.github/workflows/label-pr.yml` が自動付与します。`main`向けPRのオープン時（`opened`）に付けられ、タイトルを変更したとき（`edited`）や再オープンしたときも、いったん外して付け直されます。接頭辞が無い場合はラベルを付けず、リリースノートでは「その他」に分類されます。
+
+| 接頭辞                                                                  | ラベル          | リリースノートの分類                   |
+| ----------------------------------------------------------------------- | --------------- | -------------------------------------- |
+| `feat`                                                                  | `feature`       | ✨ 新機能 (Features)                   |
+| `fix`                                                                   | `fix`           | 🐛 バグ修正 (Bug Fixes)                |
+| `perf`                                                                  | `performance`   | ⚡ パフォーマンス・改善 (Improvements) |
+| `refactor`                                                              | `improvement`   | ⚡ パフォーマンス・改善 (Improvements) |
+| `docs`                                                                  | `documentation` | 📝 ドキュメント (Documentation)        |
+| `build` / `chore` / `ci`（scopeが`deps`または`dependencies`の場合のみ） | `dependencies`  | 📦 依存パッケージ更新 (Dependencies)   |
+| Dependabot形式（タイトルが`Bump `で始まる場合）                         | `dependencies`  | 📦 依存パッケージ更新 (Dependencies)   |
+| その他・接頭辞なし                                                      | 付与しない      | 🔧 その他 (Other Changes)              |
+
 - PR作成前に [コードレビュー](./code-review.md) を実施する。対象はRust関連のみで、ドキュメントは不要。
 
 ## PR補助ワークフローの自己修復と再試行
 
 - Auto Assign PR Creator は GitHub API へのリクエストを最大3回まで自動リトライします。HTTP 400、401、403、404、422 は恒久的な失敗として扱い、ワークフローの失敗として可視化します。
+- `.github/release.yml` の分類に使うラベルが不足している場合は、PRタイトルの分類用ラベルを付与するワークフローが不足分だけを作成します。
+  - ラベルの作成には `issues: write` 権限、ラベル付与には `pull-requests: write` 権限を使います。
 
 ## リリースタグ
 

@@ -2,6 +2,6 @@
 stack = "gpui"
 review_lang = "Rust"
 has_betterleaks = "false"
-has_label_pr = "false"
+has_label_pr = "true"
 has_auto_assign = "true"
 has_tools = "false"
