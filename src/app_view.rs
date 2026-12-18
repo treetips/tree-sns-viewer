@@ -190,7 +190,9 @@ impl AppView {
                 let _ = std::process::Command::new("open").arg(&url).spawn();
                 wry::NewWindowResponse::Deny
             })
-            .with_download_started_handler(|_, _| false)
+            // Why not 既定の Downloads へそのまま保存するか: 保存されたことに
+            // 気づけないため、保存パネルで場所と名前を選べるようにする。
+            .with_download_started_handler(|_, path| crate::download::confirm_destination(path))
             .with_on_page_load_handler(move |event, url| {
                 let phase = match event {
                     wry::PageLoadEvent::Started => "started",
