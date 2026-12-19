@@ -921,8 +921,8 @@ impl SettingsPage {
                                 SnsService::Bluesky => "bsky-hover-preview-info",
                             },
                             lang.pick(
-                                "タイムラインの動画にマウスを合わせると自動で再生します。",
-                                "Videos in the timeline play automatically when hovered.",
+                                "タイムラインの動画にマウスを合わせると自動で再生します。再生後は画面外にスクロールするまで再生を続けます。",
+                                "Videos in the timeline play automatically when hovered. Playback continues until scrolled out of view.",
                             ),
                         )),
                     ))

@@ -681,6 +681,9 @@ pub fn select_following_sort_script(sort_index: usize) -> String {
 /// 設定だけを更新する場合は `window.__snsVideoConfig` を差し替える。
 /// コントローラは初回だけ設置し、以降は定期走査で設定を参照する。
 /// 自動読み込みがオフのときは動画を停止し、`preload` を止めて読み込みも抑える。
+/// ホバーで一度再生した動画はホバーを外れても画面内にいる間は再生を続け、
+/// 画面外へスクロールしたら停止する。
+/// Xのプレビュー表示の動画はホバー時にプレイヤーの再生ボタンを押して生成させる。
 /// ユーザーがクリックして再生した動画は一定時間そのままにする。
 pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> String {
     let auto_load_js = if auto_load { "true" } else { "false" };
@@ -702,8 +705,12 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
   let pointerX = -1;
   let pointerY = -1;
   let lastHoverSearchAt = 0;
-  const videoContainsPoint = (video, clientX, clientY) => {{
-    const rect = video.getBoundingClientRect();
+  let hoverDirty = false;
+  const stickyVideos = new WeakSet();
+  const mutedFallbackVideos = new WeakSet();
+  const activatedPreviews = new WeakSet();
+  const elementContainsPoint = (el, clientX, clientY) => {{
+    const rect = el.getBoundingClientRect();
     return (
       clientX >= rect.left &&
       clientX <= rect.right &&
@@ -711,6 +718,8 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       clientY <= rect.bottom
     );
   }};
+  const videoContainsPoint = (video, clientX, clientY) =>
+    elementContainsPoint(video, clientX, clientY);
   const findVideo = (target, clientX, clientY) => {{
     if (!(target instanceof Element)) {{
       return null;
@@ -722,12 +731,49 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
     if (direct) {{
       return direct;
     }}
+    const scope =
+      target.closest &&
+      target.closest(
+        '[role="dialog"], [aria-modal="true"], article, [data-testid="tweet"], [data-testid^="postThreadItem"]'
+      );
+    if (scope) {{
+      const videos = scope.querySelectorAll ? scope.querySelectorAll('video') : [];
+      for (const video of videos) {{
+        if (videoContainsPoint(video, clientX, clientY)) {{
+          return video;
+        }}
+      }}
+      return null;
+    }}
     let node = target;
-    for (let depth = 0; depth < 12 && node; depth++) {{
+    for (let depth = 0; depth < 20 && node; depth++) {{
       const videos = node.querySelectorAll ? node.querySelectorAll('video') : [];
       for (const video of videos) {{
         if (videoContainsPoint(video, clientX, clientY)) {{
           return video;
+        }}
+      }}
+      node = node.parentElement;
+    }}
+    return null;
+  }};
+  const findPreview = (target, clientX, clientY) => {{
+    if (!(target instanceof Element)) {{
+      return null;
+    }}
+    const direct =
+      target.closest && target.closest('[data-testid="previewInterstitial"]');
+    if (direct && elementContainsPoint(direct, clientX, clientY)) {{
+      return direct;
+    }}
+    let node = target;
+    for (let depth = 0; depth < 16 && node; depth++) {{
+      const previews = node.querySelectorAll
+        ? node.querySelectorAll('[data-testid="previewInterstitial"]')
+        : [];
+      for (const preview of previews) {{
+        if (elementContainsPoint(preview, clientX, clientY)) {{
+          return preview;
         }}
       }}
       if (
@@ -740,6 +786,18 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
     }}
     return null;
   }};
+  const activatePreview = (preview) => {{
+    if (!preview || activatedPreviews.has(preview)) {{
+      return;
+    }}
+    const button =
+      preview.querySelector && preview.querySelector('[data-testid="playButton"]');
+    if (!button || !button.click) {{
+      return;
+    }}
+    activatedPreviews.add(preview);
+    button.click();
+  }};
   const inViewport = (video) => {{
     const rect = video.getBoundingClientRect();
     return (
@@ -749,31 +807,82 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       rect.left < window.innerWidth
     );
   }};
+  const startPlayback = (video, muted) => {{
+    video.muted = muted;
+    const played = video.play && video.play();
+    if (!played || !played.catch) {{
+      return;
+    }}
+    played.catch(() => {{
+      if (video.muted) {{
+        return;
+      }}
+      mutedFallbackVideos.add(video);
+      video.muted = true;
+      const retry = video.play && video.play();
+      if (retry && retry.catch) {{
+        retry.catch(() => {{}});
+      }}
+    }});
+  }};
+  const playHover = (video) => {{
+    const config = window.__snsVideoConfig || {{
+      autoLoad: false,
+      hoverEnabled: false,
+      hoverAudio: false,
+    }};
+    if (!video || !config.hoverEnabled) {{
+      return;
+    }}
+    if ((video.__snsUserPlayUntil || 0) > Date.now()) {{
+      return;
+    }}
+    stickyVideos.add(video);
+    const muted = !config.hoverAudio || mutedFallbackVideos.has(video);
+    if (video.paused) {{
+      startPlayback(video, muted);
+    }} else if (video.muted !== muted) {{
+      video.muted = muted;
+    }}
+  }};
   document.addEventListener('mouseover', (event) => {{
     pointerX = event.clientX;
     pointerY = event.clientY;
+    hoverDirty = true;
     hovered = findVideo(event.target, event.clientX, event.clientY);
+    if (hovered) {{
+      playHover(hovered);
+    }}
   }}, true);
   document.addEventListener('pointermove', (event) => {{
     pointerX = event.clientX;
     pointerY = event.clientY;
+    hoverDirty = true;
     if (!hovered || !videoContainsPoint(hovered, event.clientX, event.clientY)) {{
       const now = Date.now();
       if (now - lastHoverSearchAt >= 80) {{
         lastHoverSearchAt = now;
         hovered = findVideo(event.target, event.clientX, event.clientY);
+        if (hovered) {{
+          playHover(hovered);
+        }}
       }}
     }}
   }}, true);
   document.addEventListener('mouseout', (event) => {{
-    if (hovered && !event.relatedTarget) {{
+    if (!event.relatedTarget) {{
       hovered = null;
+      pointerX = -1;
+      pointerY = -1;
+      hoverDirty = false;
     }}
   }}, true);
   document.addEventListener('click', (event) => {{
     const video = findVideo(event.target, event.clientX, event.clientY);
     if (video) {{
       video.__snsUserPlayUntil = Date.now() + 15000;
+      stickyVideos.delete(video);
+      mutedFallbackVideos.delete(video);
     }}
   }}, true);
   const scan = () => {{
@@ -782,34 +891,64 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       hoverEnabled: false,
       hoverAudio: false,
     }};
+    if (config.hoverEnabled && hoverDirty && pointerX >= 0 && pointerY >= 0 && document.elementFromPoint) {{
+      hoverDirty = false;
+      const target = document.elementFromPoint(pointerX, pointerY);
+      if (target) {{
+        const found = findVideo(target, pointerX, pointerY);
+        if (found) {{
+          hovered = found;
+        }} else {{
+          if (hovered && !videoContainsPoint(hovered, pointerX, pointerY)) {{
+            hovered = null;
+          }}
+          const preview = findPreview(target, pointerX, pointerY);
+          if (preview) {{
+            activatePreview(preview);
+            hoverDirty = true;
+          }}
+        }}
+      }}
+    }}
     document.querySelectorAll('video').forEach((video) => {{
       if ((video.__snsUserPlayUntil || 0) > Date.now()) {{
         return;
       }}
       const isHovered =
         video === hovered && pointerX >= 0 && videoContainsPoint(video, pointerX, pointerY);
+      if (!config.hoverEnabled) {{
+        stickyVideos.delete(video);
+        mutedFallbackVideos.delete(video);
+      }}
+      const sticky = config.hoverEnabled && stickyVideos.has(video);
+      let hoverPlaying = false;
+      if (isHovered && config.hoverEnabled) {{
+        stickyVideos.add(video);
+        hoverPlaying = true;
+      }} else if (sticky && inViewport(video)) {{
+        hoverPlaying = true;
+      }} else if (sticky) {{
+        stickyVideos.delete(video);
+        mutedFallbackVideos.delete(video);
+      }}
       let shouldPlay = false;
       let muted = true;
-      if (isHovered && config.hoverEnabled) {{
+      if (hoverPlaying) {{
         shouldPlay = true;
-        muted = !config.hoverAudio;
+        muted = !config.hoverAudio || mutedFallbackVideos.has(video);
       }} else if (config.autoLoad && inViewport(video)) {{
         shouldPlay = true;
         muted = true;
       }}
-      if (!config.autoLoad && !isHovered && video.preload !== 'none') {{
+      if (!config.autoLoad && !hoverPlaying && video.preload !== 'none') {{
         try {{
           video.preload = 'none';
         }} catch (error) {{}}
       }}
       if (shouldPlay) {{
         if (video.paused) {{
-          video.muted = muted;
-          const played = video.play && video.play();
-          if (played && played.catch) {{
-            played.catch(() => {{}});
-          }}
-        }} else if (isHovered && video.muted !== muted) {{
+          startPlayback(video, muted);
+        }} else if (hoverPlaying && video.muted !== muted) {{
           video.muted = muted;
         }}
       }} else if (!video.paused) {{
@@ -936,5 +1075,13 @@ mod tests {
         // ホバー判定は post 全体でなく動画の矩形内に限定する
         assert!(script.contains("videoContainsPoint"));
         assert!(script.contains("hovered = findVideo(event.target, event.clientX, event.clientY)"));
+        // ホバーで一度再生した動画は画面内の間は再生を維持し、画面外で停止する
+        assert!(script.contains("stickyVideos.add(video)"));
+        assert!(script.contains("stickyVideos.has(video)"));
+        assert!(script.contains("} else if (sticky && inViewport(video))"));
+        assert!(script.contains("playHover(hovered)"));
+        // Xのプレビュー動画はホバー時にプレイヤーを生成させる
+        assert!(script.contains("previewInterstitial"));
+        assert!(script.contains("activatePreview(preview)"));
     }
 }
