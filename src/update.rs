@@ -274,6 +274,8 @@ pub fn verify_app(app: &Path, lang: Lang) -> Result<(), String> {
 
 /// 実行中のバイナリが .app の中にある場合、そのバンドルのパスを返す。
 pub fn running_app_bundle() -> Option<PathBuf> {
+    // 自分の .app バンドルの位置特定のみに使い、権限の判断には使わない。
+    // nosemgrep: rust.lang.security.current-exe.current-exe
     let exe = std::env::current_exe().ok()?;
     let macos_dir = exe.parent()?;
     if macos_dir.file_name().map(|n| n != "MacOS").unwrap_or(true) {

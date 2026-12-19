@@ -28,11 +28,15 @@ pub fn install() {
         eprintln!("context menu localizer: willOpenMenu:withEvent: not found");
         return;
     }
+    // SAFETY: 差し替え実装と同じシグネチャの関数ポインタへ変換する。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let imp: Imp = unsafe {
         std::mem::transmute::<unsafe extern "C-unwind" fn(&AnyObject, Sel, &NSMenu, &NSEvent), Imp>(
             sns_will_open_menu,
         )
     };
+    // SAFETY: 型文字列をメソッドのシグネチャと一致させて登録する FFI 呼び出し。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let added = unsafe {
         objc2::ffi::class_addMethod(
             cls as *const AnyClass as *mut AnyClass,
@@ -54,6 +58,7 @@ pub fn install() {
     };
     // SAFETY: 両メソッドとも同じシグネチャ (NSMenu*, NSEvent*) であり、入れ替え後は
     // sns_ 側が元の実装を指すため、差し替え実装から元の処理を呼べる。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         original.exchange_implementation(replacement);
     }
@@ -69,6 +74,8 @@ unsafe extern "C-unwind" fn sns_will_open_menu(
     menu: &NSMenu,
     event: &NSEvent,
 ) {
+    // SAFETY: 入れ替え済みの元の実装を呼び、参照は呼び出し中のみ有効。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         if let Some(cls) = AnyClass::get(c"WKWebView") {
             if let Some(method) = cls.instance_method(sel!(sns_willOpenMenu:withEvent:)) {

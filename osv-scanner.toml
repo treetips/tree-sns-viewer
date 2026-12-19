@@ -1,0 +1,41 @@
+# osv-scanner の除外設定。
+# Why not 依存更新で解消するか: 下記の大半は修正版の存在しない unmaintained
+# アドバイザリであり、glib の脆弱性は上流（gpui-webview / wry）が固定する
+# gtk 0.18 系の制約により 0.20 へ更新できないため。
+# 修正版が公開されたら依存を更新して除外を外すこと。
+# effectiveUntil を過ぎたら再評価すること。
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0429"
+effectiveUntil = 2027-06-19
+reason = "glib::VariantStrIter の unsound な Iterator 実装（修正は 0.20.0）。glib は gpui-webview / wry 経由の Linux 向け間接依存で macOS ビルドの依存グラフに含まれず、この API は使用しない。上流の gtk スタック更新で解消する。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0436"
+effectiveUntil = 2027-12-19
+reason = "paste は unmaintained アドバイザリ（全バージョン対象・修正版なし）。gpui-component 経由の proc-macro 専用依存でコンパイル時にのみ使われ、配布バイナリには含まれない。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0370"
+effectiveUntil = 2027-12-19
+reason = "proc-macro-error は unmaintained アドバイザリ（修正版なし）。glib-macros 経由の proc-macro 専用依存でコンパイル時にのみ使われ、配布バイナリには含まれない。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+effectiveUntil = 2027-12-19
+reason = "ttf-parser は unmaintained アドバイザリ（修正版なし）。gpui / cosmic-text 経由のフォント解析用間接依存であり、脆弱性ではなく保守状態の通知のため利用継続を記録する。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+effectiveUntil = 2027-12-19
+reason = "zvariant は unmaintained アドバイザリ（修正版なし）。gpui の Linux アクセシビリティ（accesskit_atspi）経由の間接依存で、macOS ビルドの依存グラフには含まれない。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+effectiveUntil = 2027-12-19
+reason = "zbus_names は unmaintained アドバイザリ（修正版なし）。gpui の Linux アクセシビリティ（atspi-common）経由の間接依存で、macOS ビルドの依存グラフには含まれない。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+effectiveUntil = 2027-12-19
+reason = "zvariant_derive は unmaintained アドバイザリ（修正版なし）。zvariant の proc-macro で Linux アクセシビリティ経由の間接依存であり、macOS ビルドの依存グラフには含まれない。"

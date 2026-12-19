@@ -1267,6 +1267,8 @@ impl AppView {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(std::env::temp_dir)
                 .join(format!(".tree-sns-viewer-update-{}", std::process::id())),
+            // バンドル外起動時の更新作業ディレクトリ。pid とナノ秒時刻で予測困難な名前にする。
+            // nosemgrep: rust.lang.security.temp-dir.temp-dir
             None => std::env::temp_dir().join(format!(
                 "tree-sns-viewer-update-{}-{nanos}",
                 std::process::id()
@@ -1584,6 +1586,7 @@ impl AppView {
             // SAFETY: 宛先なしで送るとフォーカス中の要素からレスポンダチェーンを辿る。
             // WKWebView自体はundo:に応答しないため、内部のエディタへ届く経路で送る。
             // GPUIビューへ戻ってきた場合は再送しないようガードしている。
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let _: Bool = unsafe {
                 objc2::msg_send![app, sendAction: command, to: std::ptr::null::<objc2::runtime::AnyObject>(), from: std::ptr::null::<objc2::runtime::AnyObject>()]
             };
