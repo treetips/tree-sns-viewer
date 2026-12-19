@@ -37,11 +37,31 @@ env:
 jobs:
   verify:
     name: Build & Test
-    runs-on: macos-latest
+    runs-on: xcode-27
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      # xcode-27 ランナーには複数の Xcode 27 系が入っているため、
+      # 既定ではなく最新のものを使う。
+      - name: Select latest Xcode 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APPS=(/Applications/Xcode_27*.app)
+          if [ "${#APPS[@]}" -eq 0 ]; then
+            echo "::error::Xcode 27 is not installed."
+            exit 1
+          fi
+          XCODE_APP="$(printf '%s\n' "${APPS[@]}" | sort -V | tail -n1)"
+          echo "Using $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
 
       # `rust-toolchain.toml` に固定したRustとcomponentsを導入する。
       - name: Install Rust toolchain
