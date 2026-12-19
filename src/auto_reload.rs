@@ -485,31 +485,29 @@ pub fn select_home_tab_script_for(
 
 /// 広告ポストの表示・非表示を設定する JavaScript。
 ///
-/// 広告の検出は複数の手がかりを使う（プロモーション／Promoted のラベル要素、
-/// placementTracking）。表示設定だけを更新する場合は `window.__snsAdsConfig` を差し替える。
+/// 広告の検出はラベルテキストだけを使う（プロモーション／Promoted／Sponsored／
+/// 「広告」単独ラベル、「○○からの広告」で終わるテキスト。`aria-label` も候補にする）。
+/// Why not placementTracking の有無か: 再生した動画プレイヤーにも現れるため、
+/// 通常の動画投稿まで広告と誤判定して消えてしまう。
+/// 表示設定だけを更新する場合は `window.__snsAdsConfig` を差し替える。
 /// コントローラは初回だけ設置し、以降は定期走査で設定を参照する。
 pub fn ads_script(show_ads: bool) -> String {
     let show_ads_js = if show_ads { "true" } else { "false" };
-    format!(
+    let mut script = String::from("(() => {\n");
+    script.push_str(NORM_HELPERS_JS);
+    script.push_str(&format!(
         r#"
-(() => {{
   window.__snsAdsConfig = {{ showAds: {show_ads_js} }};
-  const norm = (el) =>
-    (((el && (el.innerText || el.textContent)) || '').replace(/\\s+/g, ' ').trim());
   const isAd = (article) => {{
-    if (article.querySelector('[data-testid="placementTracking"]')) {{
-      return true;
-    }}
-    return Array.from(article.querySelectorAll('*')).some((el) => {{
-      const text = norm(el);
-      return (
+    return [article, ...Array.from(article.querySelectorAll('*'))].some((el) =>
+      textsOf(el).some((text) => (
         text === 'プロモーション' ||
         text === '広告' ||
         /^promoted$/i.test(text) ||
         /^sponsored$/i.test(text) ||
         /からの広告$/.test(text)
-      );
-    }});
+      ))
+    );
   }};
   const scan = () => {{
     const config = window.__snsAdsConfig || {{ showAds: true }};
@@ -533,7 +531,8 @@ pub fn ads_script(show_ads: bool) -> String {
   return true;
 }})()
 "#
-    )
+    ));
+    script
 }
 
 /// フォロー中の並び順（最新／人気）を選択する JavaScript。
@@ -879,7 +878,9 @@ mod tests {
         let script = ads_script(false);
         assert!(script.contains("showAds: false"));
         assert!(script.contains("プロモーション"));
-        assert!(script.contains("placementTracking"));
+        // 再生した通常の動画投稿にも現れるため、広告判定には使わない
+        assert!(!script.contains("placementTracking"));
+        assert!(script.contains("aria-label"));
         assert!(ads_script(true).contains("showAds: true"));
     }
 
