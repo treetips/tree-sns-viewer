@@ -706,11 +706,15 @@ mod tests {
 
     #[test]
     fn missing_file_loads_default() {
+        // テスト専用。存在しないファイルのパスを作るため固定名を使う。
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         let path = std::env::temp_dir().join("tree-sns-viewer-test-missing/settings.json");
         assert_eq!(Settings::load_from(&path), Settings::default());
     }
 
     fn temp_settings_path(name: &str) -> PathBuf {
+        // テスト専用。一意化のため pid を含む名前にする。
+        // nosemgrep: rust.lang.security.temp-dir.temp-dir
         std::env::temp_dir()
             .join(format!(
                 "tree-sns-viewer-test-{name}-{}",

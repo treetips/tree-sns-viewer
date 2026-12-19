@@ -46,12 +46,15 @@ pub fn install() {
     if ORIGINAL_IMP.set(original.implementation()).is_err() {
         return;
     }
+    // SAFETY: 差し替え実装と同じシグネチャの関数ポインタへ変換する。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let imp: Imp = unsafe {
         std::mem::transmute::<unsafe extern "C-unwind" fn(&AnyObject, Sel, &NSEvent) -> Bool, Imp>(
             sns_perform_key_equivalent,
         )
     };
     // SAFETY: 差し替え実装は元のメソッドと同じシグネチャで受ける。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let added = unsafe {
         objc2::ffi::class_addMethod(
             cls as *const AnyClass as *mut AnyClass,
@@ -70,6 +73,7 @@ pub fn install() {
         return;
     };
     // SAFETY: 両メソッドとも同じシグネチャであり、入れ替え後は sns_ 側が元の実装を指す。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         original.exchange_implementation(replacement);
     }
@@ -86,6 +90,7 @@ unsafe extern "C-unwind" fn sns_perform_key_equivalent(
     event: &NSEvent,
 ) -> Bool {
     // SAFETY: キー等価の処理中であり、メインスレッドで呼ばれている。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         if first_responder_is_webview() && is_nonprinting_key(event) {
             return Bool::NO;
@@ -113,6 +118,7 @@ fn is_nonprinting_key(event: &NSEvent) -> bool {
         return false;
     }
     // SAFETY: イベントはキー等価の処理対象であり、メインスレッドで実行される。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         let characters: *mut AnyObject = objc2::msg_send![event, charactersIgnoringModifiers];
         if characters.is_null() {
@@ -143,6 +149,7 @@ fn first_responder_is_webview() -> bool {
         return false;
     };
     // SAFETY: フォーカス中の要素とその祖先ビューは走査中に保持し、メインスレッドで実行される。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         let mut retained = Vec::new();
         let mut current: *mut AnyObject = objc2::rc::Retained::as_ptr(&focused) as *mut AnyObject;

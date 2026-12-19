@@ -56,6 +56,7 @@ fn set_dock_icon() {
         return;
     };
     // SAFETY: `ICON_PNG` は静的なバイト列で、`initWithBytes:length:` はデータを複製する。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     let data = unsafe {
         NSData::initWithBytes_length(
             NSData::alloc(),
@@ -68,6 +69,7 @@ fn set_dock_icon() {
     };
     let application = NSApplication::sharedApplication(main_thread);
     // SAFETY: AppKit へはメインスレッドからアクセスしている。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     unsafe {
         application.setApplicationIconImage(Some(&icon));
     }
