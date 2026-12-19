@@ -132,13 +132,28 @@ fn main() {
 
         let (window_width, window_height) = settings.window_size().unwrap_or((1024.0, 760.0));
         let mut options = TitleBar::window_options();
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds {
-            origin: Point::new(px(120.0), px(80.0)),
-            size: Size {
-                width: px(window_width),
-                height: px(window_height),
-            },
-        }));
+        // 前回終了時のディスプレイと位置があれば復元する。見つからなければ従来の固定位置にする。
+        let (bounds, display_id) = app_view::restored_placement(
+            settings.window_origin(),
+            settings.window_display_uuid(),
+            (window_width, window_height),
+            cx,
+        )
+        .map(|(bounds, display_id)| (bounds, Some(display_id)))
+        .unwrap_or_else(|| {
+            (
+                Bounds {
+                    origin: Point::new(px(120.0), px(80.0)),
+                    size: Size {
+                        width: px(window_width),
+                        height: px(window_height),
+                    },
+                },
+                None,
+            )
+        });
+        options.window_bounds = Some(WindowBounds::Windowed(bounds));
+        options.display_id = display_id;
         // ドラッグはアプリ自身が担う（既定）。カスタムタイトルバーがmouseDownで
         // start_window_moveを呼ぶため、AppKitネイティブのドラッグとは二重にしない。
         let mut title_options = TitleBar::title_bar_options();

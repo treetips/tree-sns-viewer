@@ -10,10 +10,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::TaskExt as _;
 use gpui_kit::{
-    div, px, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, Entity,
+    div, px, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, DisplayId, Entity,
     FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, Size, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowOptions,
+    Pixels, Point, Render, Size, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowOptions,
 };
 use gpui_webview::WebView;
 
@@ -34,6 +34,95 @@ pub fn apply_appearance(settings: &AppSettings, cx: &mut App) {
         _ => ThemeMode::from(cx.window_appearance()),
     };
     Theme::change(mode, None, cx);
+}
+
+/// ウィンドウ外枠の色。前景色を半透明にした中間グレーで、黒いデスクトップ背景の上でも白い背景の上でも境界が判る。
+/// Why not テーマの境界色か: ダークモードでは黒に近く、黒い背景の上で境界が消えてしまうため。
+pub(crate) fn window_border_color(cx: &App) -> gpui_kit::Hsla {
+    cx.theme().foreground.alpha(0.45)
+}
+
+/// 記録したウィンドウ配置。座標はGPUIのウィンドウ生成座標系（コンテンツ左上基準）で保持する。
+#[derive(Clone, Debug)]
+pub(crate) struct WindowPlacement {
+    origin: (f32, f32),
+    size: (f32, f32),
+    display_uuid: Option<String>,
+}
+
+/// 現在のウィンドウ配置を記録する。全画面表示中は通常配置を上書きしないようNoneを返す。
+/// Why not フレームのまま保存するか: 設定ウィンドウはネイティブのタイトルバー分だけフレームがずれるため、
+/// コンテンツ基準へ寄せないと復元時に少しずつずれていく。サイズもコンテンツ基準で既存設定と揃える。
+pub(crate) fn capture_window_placement(window: &Window, cx: &App) -> Option<WindowPlacement> {
+    if matches!(window.window_bounds(), WindowBounds::Fullscreen(_)) {
+        return None;
+    }
+    let frame = window.bounds();
+    let viewport = window.viewport_size();
+    let origin_x = f32::from(frame.origin.x);
+    let origin_y =
+        f32::from(frame.origin.y) + (f32::from(frame.size.height) - f32::from(viewport.height));
+    let display_uuid = window
+        .display(cx)
+        .and_then(|display| display.uuid().ok())
+        .map(|uuid| uuid.to_string());
+    Some(WindowPlacement {
+        origin: (origin_x, origin_y),
+        size: (f32::from(viewport.width), f32::from(viewport.height)),
+        display_uuid,
+    })
+}
+
+/// 保存した配置から復元先を解決する。ディスプレイが見つからなければNoneを返す。
+/// 表示領域からはみ出す位置の場合は、タイトルバーが掴める範囲へ寄せ、サイズは表示領域内に収める。
+/// Why not 保存時のDisplayIdか: 再起動や再接続で変わることがあるため、安定したUUIDでディスプレイを特定する。
+pub(crate) fn restored_placement(
+    origin: Option<(f32, f32)>,
+    display_uuid: Option<&str>,
+    size: (f32, f32),
+    cx: &App,
+) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let (origin_x, origin_y) = origin?;
+    let display_uuid = display_uuid?;
+    let display = cx.displays().into_iter().find(|display| {
+        display
+            .uuid()
+            .ok()
+            .map(|uuid| uuid.to_string())
+            .as_deref()
+            .is_some_and(|value| value == display_uuid)
+    })?;
+    let visible = display.visible_bounds();
+    let visible_left = f32::from(visible.origin.x);
+    let visible_top = f32::from(visible.origin.y);
+    let visible_right = visible_left + f32::from(visible.size.width);
+    let visible_bottom = visible_top + f32::from(visible.size.height);
+    let width = size.0.min(f32::from(visible.size.width));
+    let height = size.1.min(f32::from(visible.size.height));
+    // 横は最低120px、縦は上端（タイトルバー側）が見える範囲へ寄せる。完全に画面内ならそのままになる。
+    let origin_x = clamp_origin(
+        origin_x,
+        visible_left - width + 120.0,
+        visible_right - 120.0,
+        visible_left,
+    );
+    let origin_y = clamp_origin(origin_y, visible_top, visible_bottom - 40.0, visible_top);
+    let bounds = Bounds::new(
+        Point::new(px(origin_x), px(origin_y)),
+        Size {
+            width: px(width),
+            height: px(height),
+        },
+    );
+    Some((bounds, display.id()))
+}
+
+fn clamp_origin(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if min <= max {
+        value.clamp(min, max)
+    } else {
+        fallback
+    }
 }
 
 fn resolved_theme_mode(settings: &AppSettings, cx: &App) -> ThemeMode {
@@ -251,28 +340,57 @@ impl AppView {
         .detach();
     }
 
-    /// ウィンドウサイズが変わったら設定へ反映し、少し遅れて保存する。
-    fn note_window_size(
+    /// ウィンドウのサイズや配置が変わったら設定へ反映し、少し遅れて保存する。
+    /// 描画のたびに呼ばれるため、移動・リサイズの終了後に保存される。
+    fn note_window_placement(
         &mut self,
-        current: Option<(f32, f32)>,
-        set: fn(&mut AppSettings, f32, f32),
-        size: (f32, f32),
+        placement: WindowPlacement,
+        settings_window: bool,
         cx: &mut Context<Self>,
     ) {
-        let (width, height) = size;
+        let (width, height) = placement.size;
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return;
         }
-        let changed = match current {
+        let (saved_size, saved_origin, saved_uuid) = if settings_window {
+            (
+                self.settings.settings_window_size(),
+                self.settings.settings_window_origin(),
+                self.settings.settings_window_display_uuid(),
+            )
+        } else {
+            (
+                self.settings.window_size(),
+                self.settings.window_origin(),
+                self.settings.window_display_uuid(),
+            )
+        };
+        let size_changed = match saved_size {
             Some((saved_width, saved_height)) => {
                 (saved_width - width).abs() > 1.0 || (saved_height - height).abs() > 1.0
             }
             None => true,
         };
-        if !changed {
+        let origin_changed = match saved_origin {
+            Some((saved_x, saved_y)) => {
+                (saved_x - placement.origin.0).abs() > 1.0
+                    || (saved_y - placement.origin.1).abs() > 1.0
+            }
+            None => true,
+        };
+        let uuid_changed = saved_uuid != placement.display_uuid.as_deref();
+        if !size_changed && !origin_changed && !uuid_changed {
             return;
         }
-        set(&mut self.settings, width, height);
+        if settings_window {
+            self.settings.set_settings_window_size(width, height);
+            self.settings
+                .set_settings_window_placement(placement.origin, placement.display_uuid.as_deref());
+        } else {
+            self.settings.set_window_size(width, height);
+            self.settings
+                .set_window_placement(placement.origin, placement.display_uuid.as_deref());
+        }
         self._window_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -281,9 +399,12 @@ impl AppView {
         }));
     }
 
-    pub(crate) fn note_settings_window_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
-        let current = self.settings.settings_window_size();
-        self.note_window_size(current, AppSettings::set_settings_window_size, size, cx);
+    pub(crate) fn note_settings_window_placement(
+        &mut self,
+        placement: WindowPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        self.note_window_placement(placement, true, cx);
     }
 
     fn save_settings(&self) {
@@ -610,6 +731,16 @@ impl AppView {
         self.notify_settings_page(cx);
     }
 
+    pub(crate) fn set_window_border_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled == self.settings.window_border_enabled() {
+            return;
+        }
+        self.settings.set_window_border_enabled(enabled);
+        self.save_settings();
+        cx.notify();
+        self.notify_settings_page(cx);
+    }
+
     pub(crate) fn set_language_index(&mut self, index: usize, cx: &mut Context<Self>) {
         if index == self.settings.language_index() {
             return;
@@ -878,21 +1009,33 @@ impl AppView {
         }
 
         let lang = self.lang();
-        let (settings_width, settings_height) = self
+        let saved_size = self
             .settings
             .settings_window_size()
             .unwrap_or((980.0, 640.0));
-        // Why not 固定原点か: メインウィンドウがサブ側にあるときに設定画面まで
-        // メインディスプレイへ開いて見えなくなるため、同じディスプレイの中央に開く。
-        let display_id = window.display(cx).map(|display| display.id());
         let size = Size {
-            width: px(settings_width),
-            height: px(settings_height),
+            width: px(saved_size.0),
+            height: px(saved_size.1),
+        };
+        // 保存した配置があればそのまま復元する。無ければメインウィンドウと同じディスプレイの中央に開く。
+        // Why not 常にメイン側の中央か: 前回閉じた位置とディスプレイで開くほうが作業位置を保てるため。
+        let (window_bounds, display_id) = match restored_placement(
+            self.settings.settings_window_origin(),
+            self.settings.settings_window_display_uuid(),
+            saved_size,
+            cx,
+        ) {
+            Some((bounds, display_id)) => (WindowBounds::Windowed(bounds), Some(display_id)),
+            None => {
+                let display_id = window.display(cx).map(|display| display.id());
+                (
+                    WindowBounds::Windowed(Bounds::centered(display_id, size, cx)),
+                    display_id,
+                )
+            }
         };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                display_id, size, cx,
-            ))),
+            window_bounds: Some(window_bounds),
             display_id,
             titlebar: Some(TitlebarOptions {
                 title: Some(lang.pick("設定", "Settings").into()),
@@ -1298,69 +1441,79 @@ impl Focusable for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        {
-            let viewport = window.viewport_size();
-            let current = self.settings.window_size();
-            let size = (f32::from(viewport.width), f32::from(viewport.height));
-            self.note_window_size(current, AppSettings::set_window_size, size, cx);
+        if let Some(placement) = capture_window_placement(window, cx) {
+            self.note_window_placement(placement, false, cx);
         }
         let lang = self.lang();
         let radii = window_corner_radii(window, cx);
-        v_flex()
+        let mut root = v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                div()
-                    .id("app-title-bar")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .h(TITLE_BAR_HEIGHT)
-                    .pl(px(80.))
-                    .rounded_tl(radii.top_left)
-                    .rounded_tr(radii.top_right)
-                    .border_b_1()
-                    .border_color(cx.theme().title_bar_border)
-                    .bg(cx.theme().title_bar)
-                    // Why not gpui-component の TitleBar か: mouse_move で
-                    // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
-                    // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        if !window.default_prevented() {
-                            window.start_window_move();
-                        }
-                    })
-                    .on_double_click(|_, window, _| {
-                        if !window.default_prevented() {
-                            window.titlebar_double_click();
-                        }
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(self.update_pill(cx))
-                            .child(
-                                Button::new("open-settings")
-                                    .ghost()
-                                    .icon(IconName::Settings)
-                                    .tooltip(lang.pick("設定", "Settings"))
-                                    .on_click(cx.listener(Self::open_settings)),
-                            )
-                            .child(
-                                Button::new("open-about")
-                                    .ghost()
-                                    .icon(IconName::Info)
-                                    .tooltip("About")
-                                    .on_click(cx.listener(Self::open_about)),
-                            ),
-                    ),
-            )
-            .child(h_flex().flex_1().min_w_0().h_full().children(
-                self.columns.iter().enumerate().map(|(index, pane)| {
+            .text_color(cx.theme().foreground);
+        if self.settings.window_border_enabled() {
+            root = root
+                .border_1()
+                .border_color(window_border_color(cx))
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right);
+        }
+        root.child(
+            div()
+                .id("app-title-bar")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(TITLE_BAR_HEIGHT)
+                .pl(px(80.))
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .border_b_1()
+                .border_color(cx.theme().title_bar_border)
+                .bg(cx.theme().title_bar)
+                // Why not gpui-component の TitleBar か: mouse_move で
+                // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
+                // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    if !window.default_prevented() {
+                        window.start_window_move();
+                    }
+                })
+                .on_double_click(|_, window, _| {
+                    if !window.default_prevented() {
+                        window.titlebar_double_click();
+                    }
+                })
+                .child(div().flex_1())
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(self.update_pill(cx))
+                        .child(
+                            Button::new("open-settings")
+                                .ghost()
+                                .icon(IconName::Settings)
+                                .tooltip(lang.pick("設定", "Settings"))
+                                .on_click(cx.listener(Self::open_settings)),
+                        )
+                        .child(
+                            Button::new("open-about")
+                                .ghost()
+                                .icon(IconName::Info)
+                                .tooltip("About")
+                                .on_click(cx.listener(Self::open_about)),
+                        ),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .children(self.columns.iter().enumerate().map(|(index, pane)| {
                     let mut column = div()
                         .flex_1()
                         .min_w_0()
@@ -1370,8 +1523,8 @@ impl Render for AppView {
                         column = column.border_l_1().border_color(cx.theme().border);
                     }
                     column
-                }),
-            ))
+                })),
+        )
     }
 }
 

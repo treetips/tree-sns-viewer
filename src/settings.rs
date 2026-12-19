@@ -15,6 +15,8 @@ pub struct Settings {
     bluesky: PlatformSettings,
     #[serde(default)]
     appearance_index: usize,
+    #[serde(default = "default_true")]
+    window_border_enabled: bool,
     #[serde(default = "default_language_index")]
     language_index: usize,
     #[serde(default)]
@@ -27,9 +29,21 @@ pub struct Settings {
     #[serde(default)]
     window_height: Option<f32>,
     #[serde(default)]
+    window_x: Option<f32>,
+    #[serde(default)]
+    window_y: Option<f32>,
+    #[serde(default)]
+    window_display_uuid: Option<String>,
+    #[serde(default)]
     settings_window_width: Option<f32>,
     #[serde(default)]
     settings_window_height: Option<f32>,
+    #[serde(default)]
+    settings_window_x: Option<f32>,
+    #[serde(default)]
+    settings_window_y: Option<f32>,
+    #[serde(default)]
+    settings_window_display_uuid: Option<String>,
 }
 
 /// 列に表示するサービス。設定ファイルでは小文字の名前で保存する。
@@ -328,6 +342,31 @@ fn sized(width: Option<f32>, height: Option<f32>) -> Option<(f32, f32)> {
     ))
 }
 
+fn placed_origin(x: Option<f32>, y: Option<f32>) -> Option<(f32, f32)> {
+    match (x, y) {
+        (Some(x), Some(y)) if x.is_finite() && y.is_finite() => Some((x, y)),
+        _ => None,
+    }
+}
+
+fn set_placed_origin(
+    x: &mut Option<f32>,
+    y: &mut Option<f32>,
+    uuid: &mut Option<String>,
+    origin: (f32, f32),
+    display_uuid: Option<&str>,
+) {
+    let (new_x, new_y) = origin;
+    if new_x.is_finite() && new_y.is_finite() {
+        *x = Some(new_x);
+        *y = Some(new_y);
+        // 座標が採用できないときにUUIDだけ更新すると、旧座標と新ディスプレイの不整合な組になるため揃えて更新する。
+        *uuid = display_uuid
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+    }
+}
+
 fn set_sized(width: &mut Option<f32>, height: &mut Option<f32>, new_width: f32, new_height: f32) {
     if new_width.is_finite() && new_height.is_finite() && new_width > 0.0 && new_height > 0.0 {
         *width = Some(new_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH));
@@ -342,13 +381,20 @@ impl Default for Settings {
             x: PlatformSettings::default(),
             bluesky: PlatformSettings::default(),
             appearance_index: 0,
+            window_border_enabled: true,
             language_index: default_language_index(),
             text_size: Some(DEFAULT_TEXT_SIZE),
             legacy_font_size_index: None,
             window_width: None,
             window_height: None,
+            window_x: None,
+            window_y: None,
+            window_display_uuid: None,
             settings_window_width: None,
             settings_window_height: None,
+            settings_window_x: None,
+            settings_window_y: None,
+            settings_window_display_uuid: None,
         }
     }
 }
@@ -424,6 +470,15 @@ impl Settings {
         self.appearance_index = clamp_index(index);
     }
 
+    /// ウィンドウの外枠に境界線を表示するか。
+    pub fn window_border_enabled(&self) -> bool {
+        self.window_border_enabled
+    }
+
+    pub fn set_window_border_enabled(&mut self, enabled: bool) {
+        self.window_border_enabled = enabled;
+    }
+
     pub fn language_index(&self) -> usize {
         self.language_index
     }
@@ -489,6 +544,54 @@ impl Settings {
         );
     }
 
+    /// メインウィンドウの配置（左上座標）。不正な値や未保存の場合は None。
+    pub fn window_origin(&self) -> Option<(f32, f32)> {
+        placed_origin(self.window_x, self.window_y)
+    }
+
+    /// メインウィンドウがあるディスプレイの永続ID。未保存や空の場合は None。
+    pub fn window_display_uuid(&self) -> Option<&str> {
+        self.window_display_uuid
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn set_window_placement(&mut self, origin: (f32, f32), display_uuid: Option<&str>) {
+        set_placed_origin(
+            &mut self.window_x,
+            &mut self.window_y,
+            &mut self.window_display_uuid,
+            origin,
+            display_uuid,
+        );
+    }
+
+    /// 設定ウィンドウの配置（左上座標）。不正な値や未保存の場合は None。
+    pub fn settings_window_origin(&self) -> Option<(f32, f32)> {
+        placed_origin(self.settings_window_x, self.settings_window_y)
+    }
+
+    /// 設定ウィンドウがあるディスプレイの永続ID。未保存や空の場合は None。
+    pub fn settings_window_display_uuid(&self) -> Option<&str> {
+        self.settings_window_display_uuid
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn set_settings_window_placement(
+        &mut self,
+        origin: (f32, f32),
+        display_uuid: Option<&str>,
+    ) {
+        set_placed_origin(
+            &mut self.settings_window_x,
+            &mut self.settings_window_y,
+            &mut self.settings_window_display_uuid,
+            origin,
+            display_uuid,
+        );
+    }
+
     /// 設定ウィンドウのサイズ（幅・高さ）。不正な値や未保存の場合は None。
     pub fn settings_window_size(&self) -> Option<(f32, f32)> {
         sized(self.settings_window_width, self.settings_window_height)
@@ -532,6 +635,14 @@ impl Settings {
         } else {
             settings.settings_window_width = None;
             settings.settings_window_height = None;
+        }
+        if settings.window_origin().is_none() {
+            settings.window_x = None;
+            settings.window_y = None;
+        }
+        if settings.settings_window_origin().is_none() {
+            settings.settings_window_x = None;
+            settings.settings_window_y = None;
         }
         settings
     }
@@ -718,8 +829,11 @@ mod tests {
 
     #[test]
     fn defaults_match_reference_settings() {
-        let settings = Settings::default();
+        let mut settings = Settings::default();
         assert_eq!(settings.appearance_index(), 0);
+        assert!(settings.window_border_enabled());
+        settings.set_window_border_enabled(false);
+        assert!(!settings.window_border_enabled());
         assert_eq!(settings.language_index(), 1);
         assert_eq!(settings.text_size(), DEFAULT_TEXT_SIZE);
         assert!(x_platform(&settings).hover_preview_enabled());
@@ -762,6 +876,7 @@ mod tests {
         std::fs::write(&path, "{ \"reload_interval_secs\": 45 }").expect("write settings");
         let settings = Settings::load_from(&path);
         assert_eq!(settings.platform(SnsService::X).reload_interval_secs(), 45);
+        assert!(settings.window_border_enabled());
         assert_eq!(settings.language_index(), 1);
         assert!(settings.platform(SnsService::X).hover_preview_enabled());
         if let Some(parent) = path.parent() {
@@ -787,6 +902,50 @@ mod tests {
         assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
         settings.set_window_size(f32::NAN, 600.0);
         assert_eq!(settings.window_size(), Some((320.0, 4320.0)));
+    }
+
+    #[test]
+    fn window_placements_default_to_none_and_round_trip() {
+        let mut settings = Settings::default();
+        assert_eq!(settings.window_origin(), None);
+        assert_eq!(settings.window_display_uuid(), None);
+        assert_eq!(settings.settings_window_origin(), None);
+        assert_eq!(settings.settings_window_display_uuid(), None);
+        settings.set_window_placement((1920.0, 120.0), Some("display-a"));
+        assert_eq!(settings.window_origin(), Some((1920.0, 120.0)));
+        assert_eq!(settings.window_display_uuid(), Some("display-a"));
+        settings.set_settings_window_placement((-40.0, 80.0), Some("display-b"));
+        assert_eq!(settings.settings_window_origin(), Some((-40.0, 80.0)));
+        assert_eq!(settings.settings_window_display_uuid(), Some("display-b"));
+        let path = temp_settings_path("placement-roundtrip");
+        settings.save_to(&path).expect("save settings");
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.window_origin(), Some((1920.0, 120.0)));
+        assert_eq!(loaded.window_display_uuid(), Some("display-a"));
+        assert_eq!(loaded.settings_window_origin(), Some((-40.0, 80.0)));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn invalid_window_placement_in_file_is_ignored() {
+        let path = temp_settings_path("placement-invalid");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"window_x\": 100 }").expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.window_origin(), None);
+        std::fs::write(
+            &path,
+            "{ \"window_x\": 10, \"window_y\": 20, \"window_display_uuid\": \"\" }",
+        )
+        .expect("write settings");
+        let settings = Settings::load_from(&path);
+        assert_eq!(settings.window_origin(), Some((10.0, 20.0)));
+        assert_eq!(settings.window_display_uuid(), None);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 
     #[test]
