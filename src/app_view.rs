@@ -11,9 +11,9 @@ use gpui_kit::component::{
 use gpui_kit::TaskExt as _;
 use gpui_kit::{
     div, px, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, DisplayId, Entity,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, Point, Render, Size, Styled as _, Subscription, Task, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowOptions,
+    FocusHandle, Focusable, InteractiveElement as _, IntoElement, MouseButton, NavigationDirection,
+    ParentElement as _, Pixels, Point, Render, Size, Styled as _, Subscription, Task,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_webview::WebView;
 
@@ -272,6 +272,10 @@ impl AppView {
         let async_for_handler = cx.to_async();
         let mut builder = wry::WebViewBuilder::new()
             .with_url(service.home_url())
+            // 2本指の横スクロールをページ端のスワイプとしてWKWebViewに処理させる。
+            // Why not GPUI側のナビゲーション入力だけか: 横スクロールは
+            // ScrollWheelとして届くため、標準ジェスチャを有効にしないと戻る・進むにならない。
+            .with_back_forward_navigation_gestures(true)
             .with_navigation_handler(|url| {
                 url.starts_with("https://") || url.starts_with("http://")
             })
@@ -447,6 +451,28 @@ impl AppView {
         let webview = pane.webview.clone();
         webview.update(cx, |view, _| {
             let _ = view.raw().evaluate_script(&script);
+        });
+    }
+
+    /// トラックパッドの左右スワイプ（GPUIのナビゲーション入力）で列のページを戻る・進む。
+    ///
+    /// Why not WKWebViewの標準ジェスチャだけか: GPUIのオーバーレイが
+    /// `swipeWithEvent:` を先に受けるため、そちら経由の入力では標準ジェスチャに届かない。
+    fn navigate_column_by_swipe(
+        &mut self,
+        column_id: u64,
+        direction: NavigationDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(column_index) = self.column_index_by_id(column_id) else {
+            return;
+        };
+        let webview = self.columns[column_index].webview.clone();
+        webview.update(cx, |view, _| {
+            let _ = match direction {
+                NavigationDirection::Back => view.raw().go_back(),
+                NavigationDirection::Forward => view.raw().go_forward(),
+            };
         });
     }
 
@@ -1516,10 +1542,37 @@ impl Render for AppView {
                 .min_w_0()
                 .h_full()
                 .children(self.columns.iter().enumerate().map(|(index, pane)| {
+                    let column_id = pane.id;
                     let mut column = div()
                         .flex_1()
                         .min_w_0()
                         .h_full()
+                        // GPUIがスワイプ等を変換したナビゲーション入力を列ごとに受ける。
+                        // 標準ジェスチャと二重に発火させないよう伝播を止める。
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Back),
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.navigate_column_by_swipe(
+                                    column_id,
+                                    NavigationDirection::Back,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Navigate(NavigationDirection::Forward),
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                window.prevent_default();
+                                this.navigate_column_by_swipe(
+                                    column_id,
+                                    NavigationDirection::Forward,
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(pane.webview.clone());
                     if index > 0 {
                         column = column.border_l_1().border_color(cx.theme().border);
