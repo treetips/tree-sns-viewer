@@ -11,16 +11,14 @@
 
 ## モデルの選定ルール
 
-1. DeepSeekのFlash系の最新バージョンの無料モデルを使う。 無料モデルは `--effort` は常に最低にしてトークン消費を抑える。
-2. DeepSeekのFlash系の最新バージョンの有料モデルを使う。 `--effort` は `high` で固定する。
-3. 他の使えるFreeモデルを順次試す。
+1. DeepSeek V4.1 Flash 1214 Fast（`deepseek-v4.1-flash-fast`）に固定する。推論量は `high` に固定する（`scripts/ocr-review` が設定する）。
 
 ## 運用
 
 - 疎通確認: `ocr llm test`
   - 403を返す場合は、OpenCode Goのコンソールでモデルの提供状況を確認します。
-- 実行: `ocr review`（ワークスペース）、`ocr review --from main --to <branch>`（ブランチ区間）
-  重要な内容の際は `--effort high` を付けます。
+- 実行: `./scripts/ocr-review`（ワークスペース）、`./scripts/ocr-review --from main --to <branch>`（ブランチ区間）
+  モデルと推論量はスクリプトが固定するため、`ocr review` を直接実行しないでください。
 - レビュー対象はRust関連のみで、`.md` 等のドキュメントは不要。
   - `ocr` はMarkdownをレビューしない（`unsupported_ext`）。ドキュメントだけの変更では指摘が0件になる。
 - レビューはPR作成前に実行する。
