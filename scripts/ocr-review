@@ -7,19 +7,32 @@ set -euo pipefail
 model="deepseek-v4.1-flash-fast"
 
 config="$HOME/.opencodereview/config.json"
+if [ ! -f "$config" ]; then
+  echo "OCR config not found: $config" >&2
+  exit 1
+fi
+
+# 設定ファイルはグローバルな1ファイルを書き換えるため、並行実行を直列化する。
+lock="$HOME/.opencodereview/ocr-review.lock"
+attempts=0
+while ! mkdir "$lock" 2>/dev/null; do
+  attempts=$((attempts + 1))
+  if [ "$attempts" -ge 60 ]; then
+    echo "OCR review is already running (lock: $lock)" >&2
+    exit 1
+  fi
+  sleep 1
+done
+
 backup="$(mktemp)"
 cp "$config" "$backup"
 
 cleanup() {
-  if [[ -f "$backup" ]]; then
-    cp "$backup" "$config"
-    rm -f "$backup"
-  fi
+  cp "$backup" "$config"
+  rm -f "$backup"
+  rmdir "$lock" 2>/dev/null || true
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
 
 ocr config set custom_providers.opencode-go.model "$model" >/dev/null
 # 推論量を high に固定する。
@@ -32,5 +45,5 @@ if ! test_output="$(OCR_LLM_TIMEOUT=60 ocr llm test 2>&1)"; then
   exit 1
 fi
 echo "Using model: $model" >&2
-# リクエスト単位のタイムアウトは既定の300秒とし、呼び出し側の指定があれば尊重する。
-OCR_LLM_TIMEOUT="${OCR_LLM_TIMEOUT:-300}" ocr review "$@"
+# リクエスト単位のタイムアウトは既定の300秒を明示する。
+OCR_LLM_TIMEOUT=300 ocr review "$@"
