@@ -1,0 +1,114 @@
+name: Security
+
+# 依存脆弱性・シークレット・静的解析を ubuntu ランナーで実行する。
+# Why not macOS ランナーか: このプロジェクトのビルドは macOS 固有依存
+# （GPUI / wry / objc2）を持つため、macOS ランナーに依存させると
+# セキュリティ検査がビルド可否に引きずられる。検査自体は
+# Cargo.lock とソース解析で完結するので ubuntu で十分。
+# 既存の clippy / fmt / test は ci.yml（macOS）が担っている。
+#
+# 見送り（導入しない理由）:
+# - Rust Doctor（arthjean/rust-doctor）: 実在しメンテナンス中
+#   （GitHub Action `arthjean/rust-doctor` あり、cargo install / npx で導入可）。
+#   ただし内部で `cargo clippy` によるコンパイルを必須とし（Rust >= 1.95、
+#   Ubuntu では本プロジェクトの macOS 固有依存をビルドできない）、
+#   既存 ci.yml の macOS 上 clippy -D warnings とも重なるため見送る。
+# - ZAP（zaproxy/action-baseline 等）: 本プロジェクトにローカル HTTP サーバー
+#   は無く（start.sh は GPUI デスクトップアプリのバイナリを起動するのみ）、
+#   スキャン対象が存在しない。表示先の x.com / bsky.app は第三者のサイトで
+#   自組織の対象ではないため、任意 URL スキャンも導入しない。
+# - cargo audit / cargo deny: 既存 CI には無い。cargo audit は RustSec の
+#   脆弱性検査であり、OSV-Scanner / Trivy が Cargo.lock に対して既に
+#   同じアドバイザリ群（OSV に RustSec/GitHub Advisory を含む）を検査するため
+#   重複回避のため見送る（必要になれば rustsec/audit-check の追加は容易）。
+#   cargo deny はライセンス許容方針（deny.toml）の決定が前提で未決のため見送る。
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  # 週次（月曜 03:00 UTC = 12:00 JST）で新規アドバイザリを検出する。
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    name: Gitleaks (secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan for secrets
+        uses: gitleaks/gitleaks-action@v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # コメント投稿のために pull-requests: write を付与せず、失敗は exit code で知らせる。
+          GITLEAKS_ENABLE_COMMENTS: 'false'
+
+  osv:
+    name: OSV-Scanner (dependencies)
+    # 公式 reusable workflow。脆弱性があれば失敗する（fail-on-vuln 既定 true）。
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@v2.8.0
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+  trivy:
+    name: Trivy (fs scan)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # CRITICAL / HIGH のみで失敗させる。修正不能な脆弱性は除外し、
+      # 既存コードをいきなり全件で落とさない。
+      - name: Scan filesystem (vulnerabilities, secrets, config)
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          scanners: 'vuln,secret,config'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+          ignore-unfixed: true
+          skip-dirs: 'target,.git'
+
+  semgrep:
+    name: Semgrep (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Semgrep
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.x'
+
+      - name: Install semgrep
+        run: pip install semgrep
+
+      # p/rust は Rust 向けの公式レジストリ設定。--error で検出時に失敗させる。
+      - name: Scan Rust sources
+        run: >-
+          semgrep scan --config p/rust --error --metrics=off
+          --disable-version-check --exclude target .

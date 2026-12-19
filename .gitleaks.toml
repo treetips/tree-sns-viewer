@@ -1,0 +1,8 @@
+# gitleaks 設定。
+# Why not カスタムルールか: 既定ルール集合で十分であり、テスト用ダミー等の
+# 誤検出はローカルスキャン（git 履歴・作業ツリー）で確認できなかったため、
+# allowlist も追加しない。誤検出が実際に発生した場合のみ追加する。
+title = "tree-sns-viewer gitleaks config"
+
+[extend]
+useDefault = true
