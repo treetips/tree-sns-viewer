@@ -45,6 +45,10 @@ jobs:
   gitleaks:
     name: Gitleaks (secrets)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -73,6 +77,7 @@ jobs:
   trivy:
     name: Trivy (fs scan)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -95,6 +100,7 @@ jobs:
   semgrep:
     name: Semgrep (Rust)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -107,7 +113,8 @@ jobs:
           python-version: '3.x'
 
       - name: Install semgrep
-        run: pip install semgrep
+        # バージョンを固定してルール評価や CLI オプションの変動を抑える。
+        run: pip install semgrep==1.190.0
 
       # p/rust は Rust 向けの公式レジストリ設定。--error で検出時に失敗させる。
       # 意図的なパターンは箇所ごとに nosemgrep コメントと理由コメントで除外する。
