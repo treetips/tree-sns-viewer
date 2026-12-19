@@ -15,6 +15,8 @@
 
 対象はRustソース・アセット・`Cargo.toml`・`Cargo.lock`・CIとReleaseのワークフローです。
 
+- CI・Release・依存更新は `xcode-27` ランナーを使い、導入済みの最新の Xcode 27 系を選択します。
+- ローカルでも最新の Xcode 27 系でビルド・テストします。
 - CIとReleaseがランナー不足等でキャンセルされた場合は、`.github/workflows/ci-auto-rerun.yml` が自動で再実行します（最大5回まで）。
 - CIの `concurrency` は実行中をキャンセルしません。新規実行は直前の実行を待ってから開始されます。
 
