@@ -11,7 +11,8 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme, Disableable as _, Icon, IndexPath, Sizable as _, StyledExt as _,
+    h_flex, v_flex, window_corner_radii, ActiveTheme, Disableable as _, Icon, IndexPath,
+    Sizable as _, StyledExt as _,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -19,7 +20,7 @@ use gpui_kit::{
     SharedString, StyleRefinement, Subscription, Window,
 };
 
-use crate::app_view::{AppView, InstallPhase, UpdateState};
+use crate::app_view::{window_border_color, AppView, InstallPhase, UpdateState};
 use crate::flowing_light::FlowingLightFrame;
 use crate::i18n::Lang;
 use crate::settings::{Settings as AppSettings, SnsService};
@@ -714,6 +715,34 @@ impl SettingsPage {
                                     )),
                             ),
                         None,
+                    ))
+                    .child(setting_row(
+                        lang.pick("ウィンドウの境界線を表示", "Show window border"),
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .child(
+                                Switch::new("window-border")
+                                    .checked(settings.window_border_enabled())
+                                    .on_change(cx.listener(|this, value, _, cx| {
+                                        if let Some(view) = this.app.upgrade() {
+                                            let enabled = *value;
+                                            view.update(cx, |view, cx| {
+                                                view.set_window_border_enabled(enabled, cx)
+                                            });
+                                        }
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(lang.pick(
+                                        "ウィンドウの縁に薄い枠を表示します。黒い背景の上でも境界が分かりやすくなります。",
+                                        "Draws a subtle frame around the window so its edges stay visible against dark backgrounds.",
+                                    )),
+                            ),
+                        None,
                     )),
             )
             .child(settings_group(cx).child(setting_row(
@@ -1171,11 +1200,11 @@ fn update_status(state: &UpdateState, lang: Lang, cx: &App) -> Option<(String, g
 
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        {
-            let viewport = window.viewport_size();
-            let size = (f32::from(viewport.width), f32::from(viewport.height));
+        if let Some(placement) = crate::app_view::capture_window_placement(window, cx) {
             if let Some(view) = self.app.upgrade() {
-                view.update(cx, |view, cx| view.note_settings_window_size(size, cx));
+                view.update(cx, |view, cx| {
+                    view.note_settings_window_placement(placement, cx)
+                });
             }
         }
         let section_content: gpui_kit::AnyElement = match self.section {
@@ -1209,7 +1238,12 @@ impl Render for SettingsPage {
                 .into_any_element()
         };
 
-        h_flex()
+        let radii = window_corner_radii(window, cx);
+        let show_border = self
+            .app_settings(cx)
+            .map(|settings| settings.window_border_enabled())
+            .unwrap_or(true);
+        let mut root = h_flex()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
@@ -1223,8 +1257,17 @@ impl Render for SettingsPage {
                     }
                 }
             }))
-            .size_full()
-            .child(self.render_sidebar(cx))
+            .size_full();
+        if show_border {
+            root = root
+                .border_1()
+                .border_color(window_border_color(cx))
+                .rounded_tl(radii.top_left)
+                .rounded_tr(radii.top_right)
+                .rounded_bl(radii.bottom_left)
+                .rounded_br(radii.bottom_right);
+        }
+        root.child(self.render_sidebar(cx))
             .child(div().flex_1().min_w_0().min_h_0().h_full().child(content))
     }
 }
