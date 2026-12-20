@@ -683,6 +683,8 @@ pub fn select_following_sort_script(sort_index: usize) -> String {
 /// 自動読み込みがオフのときは動画を停止し、`preload` を止めて読み込みも抑える。
 /// ホバーで一度再生した動画はホバーを外れても画面内にいる間は再生を続け、
 /// 画面外へスクロールしたら停止する。
+/// 再生を要求した後にページ側が動画を停止しても、同じホバー／表示状態の間は
+/// 再生を繰り返し要求せず、再生と停止の往復を防ぐ。
 /// Xのプレビュー表示の動画はホバー時にプレイヤーの再生ボタンを押して生成させる。
 /// ユーザーがクリックして再生した動画は一定時間そのままにする。
 pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> String {
@@ -709,6 +711,7 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
   const stickyVideos = new WeakSet();
   const mutedFallbackVideos = new WeakSet();
   const activatedPreviews = new WeakSet();
+  const playStates = new WeakMap();
   const elementContainsPoint = (el, clientX, clientY) => {{
     const rect = el.getBoundingClientRect();
     return (
@@ -807,6 +810,12 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       rect.left < window.innerWidth
     );
   }};
+  const markRetry = (video) => {{
+    const state = playStates.get(video);
+    if (state && !state.blocked) {{
+      state.retry = true;
+    }}
+  }};
   const startPlayback = (video, muted) => {{
     video.muted = muted;
     const played = video.play && video.play();
@@ -814,16 +823,53 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       return;
     }}
     played.catch(() => {{
-      if (video.muted) {{
+      if (!video.muted) {{
+        mutedFallbackVideos.add(video);
+        video.muted = true;
+        const state = playStates.get(video);
+        if (state) {{
+          state.muted = true;
+        }}
+        const retry = video.play && video.play();
+        if (retry && retry.catch) {{
+          retry.catch(() => markRetry(video));
+        }}
         return;
       }}
-      mutedFallbackVideos.add(video);
-      video.muted = true;
-      const retry = video.play && video.play();
-      if (retry && retry.catch) {{
-        retry.catch(() => {{}});
-      }}
+      markRetry(video);
     }});
+  }};
+  const requestPlayback = (video, muted, adjustMuted) => {{
+    const previous = playStates.get(video);
+    const sameState = previous && previous.muted === muted;
+    if (sameState && previous.blocked) {{
+      return;
+    }}
+    if (video.paused) {{
+      if (sameState && !previous.retry) {{
+        if (previous.attempts >= 2) {{
+          previous.blocked = true;
+          return;
+        }}
+        if (Date.now() - previous.attemptedAt < 1000) {{
+          return;
+        }}
+      }}
+    }} else if (sameState && !previous.retry) {{
+      return;
+    }}
+    playStates.set(video, {{
+      muted,
+      blocked: sameState ? previous.blocked : false,
+      retry: false,
+      attempts: sameState ? previous.attempts + 1 : 1,
+      attemptedAt: Date.now(),
+    }});
+    if (video.paused) {{
+      startPlayback(video, muted);
+    }} else if (adjustMuted && video.muted !== muted) {{
+      video.muted = muted;
+    }}
   }};
   const playHover = (video) => {{
     const config = window.__snsVideoConfig || {{
@@ -839,11 +885,7 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
     }}
     stickyVideos.add(video);
     const muted = !config.hoverAudio || mutedFallbackVideos.has(video);
-    if (video.paused) {{
-      startPlayback(video, muted);
-    }} else if (video.muted !== muted) {{
-      video.muted = muted;
-    }}
+    requestPlayback(video, muted, true);
   }};
   document.addEventListener('mouseover', (event) => {{
     pointerX = event.clientX;
@@ -883,6 +925,18 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       video.__snsUserPlayUntil = Date.now() + 15000;
       stickyVideos.delete(video);
       mutedFallbackVideos.delete(video);
+      playStates.delete(video);
+    }}
+  }}, true);
+  document.addEventListener('pause', (event) => {{
+    const video = event.target;
+    if (!video || video.tagName !== 'VIDEO') {{
+      return;
+    }}
+    const state = playStates.get(video);
+    if (state && video.paused) {{
+      state.blocked = true;
+      state.retry = false;
     }}
   }}, true);
   const scan = () => {{
@@ -946,13 +1000,12 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
         }} catch (error) {{}}
       }}
       if (shouldPlay) {{
-        if (video.paused) {{
-          startPlayback(video, muted);
-        }} else if (hoverPlaying && video.muted !== muted) {{
-          video.muted = muted;
+        requestPlayback(video, muted, hoverPlaying);
+      }} else {{
+        playStates.delete(video);
+        if (!video.paused) {{
+          video.pause();
         }}
-      }} else if (!video.paused) {{
-        video.pause();
       }}
     }});
   }};
@@ -1080,6 +1133,13 @@ mod tests {
         assert!(script.contains("stickyVideos.has(video)"));
         assert!(script.contains("} else if (sticky && inViewport(video))"));
         assert!(script.contains("playHover(hovered)"));
+        // ページ側に停止されても同じホバー状態では再生を繰り返し要求しない
+        assert!(script.contains("const playStates = new WeakMap()"));
+        assert!(script.contains("previous.attempts >= 2"));
+        assert!(script.contains("if (state && video.paused)"));
+        assert!(script.contains("document.addEventListener('pause'"));
+        assert!(script.contains("requestPlayback(video, muted, hoverPlaying)"));
+        assert!(script.contains("playStates.delete(video)"));
         // Xのプレビュー動画はホバー時にプレイヤーを生成させる
         assert!(script.contains("previewInterstitial"));
         assert!(script.contains("activatePreview(preview)"));
