@@ -125,6 +125,45 @@ fn clamp_origin(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// ページの要素フルスクリーン開始・終了を伝えるIPCメッセージを解釈する。
+fn parse_fullscreen_message(message: &str) -> Option<bool> {
+    match message.trim() {
+        "sns-fullscreen:enter" => Some(true),
+        "sns-fullscreen:exit" => Some(false),
+        _ => None,
+    }
+}
+
+/// 要素フルスクリーン中はWebKitがWebViewを専用の全画面ウィンドウへ移す。
+///
+/// Why not GPUIの配置更新に任せるか: GPUIは毎フレームWebViewのフレームを元の列サイズへ
+/// 設定するため、全画面ウィンドウ内のWebViewが列幅に縮み、画面いっぱいに表示されない。
+/// 全画面中は親ビューの領域いっぱいに広げ、ウィンドウのリサイズにも追従させる。
+fn apply_fullscreen_native_view(raw: &wry::WebView, active: bool) {
+    use objc2_app_kit::{NSAutoresizingMaskOptions, NSView};
+    use objc2_foundation::NSPoint;
+    use wry::WebViewExtMacOS as _;
+
+    let webview = raw.webview();
+    let view: &NSView = &webview;
+    if active {
+        // SAFETY: AppKitのビュー操作はメインスレッドで行い、WebViewはこの呼び出し時点で生きている。
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        if let Some(parent) = unsafe { view.superview() } {
+            let mut frame = parent.bounds();
+            frame.origin = NSPoint::new(0.0, 0.0);
+            view.setFrame(frame);
+        }
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+    } else {
+        // wryが子ウィンドウ用に設定する元のマスクへ戻す。
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+    }
+}
+
 fn resolved_theme_mode(settings: &AppSettings, cx: &App) -> ThemeMode {
     match settings.appearance_index() {
         1 => ThemeMode::Light,
@@ -167,6 +206,9 @@ struct ColumnPane {
     id: u64,
     service: SnsService,
     webview: Entity<WebView>,
+    /// ページが要素フルスクリーン中のときはtrue。WebKitがWebViewを専用ウィンドウへ移す間、
+    /// GPUI側の配置更新でWebViewのフレームを元の列サイズへ上書きしないよう描画を止める。
+    page_fullscreen: bool,
     page_loaded_at: Instant,
     periodic_reload_requested_at: Option<Instant>,
     last_auto_reload_at: Instant,
@@ -206,6 +248,7 @@ impl AppView {
                 id: column_id,
                 service,
                 webview,
+                page_fullscreen: false,
                 page_loaded_at: Instant::now(),
                 periodic_reload_requested_at: None,
                 last_auto_reload_at: Instant::now(),
@@ -270,6 +313,8 @@ impl AppView {
     ) -> Entity<WebView> {
         let weak_for_handler = cx.weak_entity();
         let async_for_handler = cx.to_async();
+        let weak_for_fullscreen = cx.weak_entity();
+        let async_for_fullscreen = cx.to_async();
         let mut builder = wry::WebViewBuilder::new()
             .with_url(service.home_url())
             // 2本指の横スクロールをページ端のスワイプとしてWKWebViewに処理させる。
@@ -286,6 +331,22 @@ impl AppView {
             // Why not 既定の Downloads へそのまま保存するか: 保存されたことに
             // 気づけないため、保存パネルで場所と名前を選べるようにする。
             .with_download_started_handler(|_, path| crate::download::confirm_destination(path))
+            .with_ipc_handler(move |request| {
+                let Some(active) = parse_fullscreen_message(request.body()) else {
+                    return;
+                };
+                let weak = weak_for_fullscreen.clone();
+                let async_cx = async_for_fullscreen.clone();
+                async_cx
+                    .spawn(async move |cx| {
+                        if let Some(view) = weak.upgrade() {
+                            view.update(cx, |view, cx| {
+                                view.set_page_fullscreen(column_id, active, cx)
+                            });
+                        }
+                    })
+                    .detach();
+            })
             .with_on_page_load_handler(move |event, url| {
                 let phase = match event {
                     wry::PageLoadEvent::Started => "started",
@@ -452,6 +513,24 @@ impl AppView {
         webview.update(cx, |view, _| {
             let _ = view.raw().evaluate_script(&script);
         });
+    }
+
+    /// ページの要素フルスクリーン状態を列へ反映する。
+    fn set_page_fullscreen(&mut self, column_id: u64, active: bool, cx: &mut Context<Self>) {
+        let Some(column_index) = self.column_index_by_id(column_id) else {
+            return;
+        };
+        let changed = self.columns[column_index].page_fullscreen != active;
+        self.columns[column_index].page_fullscreen = active;
+        if changed || active {
+            let webview = self.columns[column_index].webview.clone();
+            webview.update(cx, |view, _| {
+                apply_fullscreen_native_view(view.raw(), active);
+            });
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// トラックパッドの左右スワイプ（GPUIのナビゲーション入力）で列のページを戻る・進む。
@@ -626,6 +705,7 @@ impl AppView {
             return;
         };
         let service = self.columns[column_index].service;
+        self.set_page_fullscreen(column_id, false, cx);
         self.columns[column_index].page_loaded_at = Instant::now();
         self.columns[column_index].periodic_reload_requested_at = None;
         self.apply_video_script(cx, column_index);
@@ -917,6 +997,7 @@ impl AppView {
             id: column_id,
             service,
             webview,
+            page_fullscreen: false,
             page_loaded_at: Instant::now(),
             periodic_reload_requested_at: None,
             last_auto_reload_at: Instant::now(),
@@ -947,6 +1028,7 @@ impl AppView {
             id: column_id,
             service,
             webview,
+            page_fullscreen: false,
             page_loaded_at: Instant::now(),
             periodic_reload_requested_at: None,
             last_auto_reload_at: Instant::now(),
@@ -1543,6 +1625,13 @@ impl Render for AppView {
                 .h_full()
                 .children(self.columns.iter().enumerate().map(|(index, pane)| {
                     let column_id = pane.id;
+                    // 要素フルスクリーン中はWebKitがWebViewを専用ウィンドウへ移している。
+                    // GPUIのフレーム更新で列サイズへ戻さないよう、全画面中は配置から外す。
+                    let webview_content = if pane.page_fullscreen {
+                        div().size_full().into_any_element()
+                    } else {
+                        pane.webview.clone().into_any_element()
+                    };
                     let mut column = div()
                         .flex_1()
                         .min_w_0()
@@ -1573,7 +1662,7 @@ impl Render for AppView {
                                 );
                             }),
                         )
-                        .child(pane.webview.clone());
+                        .child(webview_content);
                     if index > 0 {
                         column = column.border_l_1().border_color(cx.theme().border);
                     }
@@ -1754,5 +1843,22 @@ impl AppView {
                 .on_click(cx.listener(Self::dismiss_pill)),
         );
         pill.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_ipc_messages_are_parsed() {
+        assert_eq!(parse_fullscreen_message("sns-fullscreen:enter"), Some(true));
+        assert_eq!(parse_fullscreen_message("sns-fullscreen:exit"), Some(false));
+        assert_eq!(
+            parse_fullscreen_message("sns-fullscreen:exit\n"),
+            Some(false)
+        );
+        assert_eq!(parse_fullscreen_message("other"), None);
+        assert_eq!(parse_fullscreen_message(""), None);
     }
 }
