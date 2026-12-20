@@ -939,6 +939,29 @@ pub fn video_script(auto_load: bool, hover_enabled: bool, hover_audio: bool) -> 
       state.retry = false;
     }}
   }}, true);
+  const notifyFullscreen = (event) => {{
+    const target =
+      event && event.target && event.target.tagName === 'VIDEO' ? event.target : null;
+    const videos = target ? [target] : Array.from(document.querySelectorAll('video'));
+    const active =
+      event && event.type === 'webkitbeginfullscreen'
+        ? true
+        : event && event.type === 'webkitendfullscreen'
+          ? false
+          : Boolean(
+              document.fullscreenElement ||
+              document.webkitFullscreenElement ||
+              document.webkitCurrentFullScreenElement ||
+              videos.some((video) => video.webkitDisplayingFullscreen)
+            );
+    if (window.ipc && window.ipc.postMessage) {{
+      window.ipc.postMessage('sns-fullscreen:' + (active ? 'enter' : 'exit'));
+    }}
+  }};
+  document.addEventListener('fullscreenchange', notifyFullscreen);
+  document.addEventListener('webkitfullscreenchange', notifyFullscreen);
+  document.addEventListener('webkitbeginfullscreen', notifyFullscreen, true);
+  document.addEventListener('webkitendfullscreen', notifyFullscreen, true);
   const scan = () => {{
     const config = window.__snsVideoConfig || {{
       autoLoad: false,
@@ -1143,5 +1166,12 @@ mod tests {
         // Xのプレビュー動画はホバー時にプレイヤーを生成させる
         assert!(script.contains("previewInterstitial"));
         assert!(script.contains("activatePreview(preview)"));
+        // 要素フルスクリーンの開始・終了をGPUI側へ通知する
+        assert!(script.contains("notifyFullscreen"));
+        assert!(script.contains("'sns-fullscreen:' + (active ? 'enter' : 'exit')"));
+        assert!(script.contains("document.addEventListener('fullscreenchange'"));
+        assert!(script.contains("event.target.tagName === 'VIDEO'"));
+        assert!(script.contains("event.type === 'webkitendfullscreen'"));
+        assert!(script.contains("document.addEventListener('webkitbeginfullscreen'"));
     }
 }
