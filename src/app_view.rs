@@ -8,6 +8,8 @@ use gpui_kit::component::{
     h_flex, v_flex, window_corner_radii, ActiveTheme, Icon, IconName, InteractiveElementExt as _,
     Theme, ThemeMode, WindowExt, TITLE_BAR_HEIGHT,
 };
+#[cfg(debug_assertions)]
+use gpui_kit::deferred;
 use gpui_kit::TaskExt as _;
 use gpui_kit::{
     div, px, AnyWindowHandle, App, AppContext as _, Bounds, ClickEvent, Context, DisplayId, Entity,
@@ -1557,6 +1559,7 @@ impl Render for AppView {
         let lang = self.lang();
         let radii = window_corner_radii(window, cx);
         let mut root = v_flex()
+            .relative()
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground);
@@ -1569,61 +1572,58 @@ impl Render for AppView {
                 .rounded_bl(radii.bottom_left)
                 .rounded_br(radii.bottom_right);
         }
-        root.child(
-            div()
-                .id("app-title-bar")
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .h(TITLE_BAR_HEIGHT)
-                .pl(px(80.))
-                .rounded_tl(radii.top_left)
-                .rounded_tr(radii.top_right)
-                .border_b_1()
-                .border_color(cx.theme().title_bar_border)
-                .bg(cx.theme().title_bar)
-                // Why not gpui-component の TitleBar か: mouse_move で
-                // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
-                // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
-                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                    if !window.default_prevented() {
-                        window.start_window_move();
-                    }
-                })
-                .on_double_click(|_, window, _| {
-                    if !window.default_prevented() {
-                        window.titlebar_double_click();
-                    }
-                })
-                .child(div().flex_1())
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(self.update_pill(cx))
-                        .child(
-                            Button::new("open-settings")
-                                .ghost()
-                                .icon(IconName::Settings)
-                                .tooltip(lang.pick("設定", "Settings"))
-                                .on_click(cx.listener(Self::open_settings)),
-                        )
-                        .child(
-                            Button::new("open-about")
-                                .ghost()
-                                .icon(IconName::Info)
-                                .tooltip("About")
-                                .on_click(cx.listener(Self::open_about)),
-                        ),
-                ),
-        )
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .children(self.columns.iter().enumerate().map(|(index, pane)| {
+        let root = root
+            .child(
+                div()
+                    .id("app-title-bar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(TITLE_BAR_HEIGHT)
+                    .pl(px(80.))
+                    .rounded_tl(radii.top_left)
+                    .rounded_tr(radii.top_right)
+                    .border_b_1()
+                    .border_color(cx.theme().title_bar_border)
+                    .bg(cx.theme().title_bar)
+                    // Why not gpui-component の TitleBar か: mouse_move で
+                    // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
+                    // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        if !window.default_prevented() {
+                            window.start_window_move();
+                        }
+                    })
+                    .on_double_click(|_, window, _| {
+                        if !window.default_prevented() {
+                            window.titlebar_double_click();
+                        }
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(self.update_pill(cx))
+                            .child(
+                                Button::new("open-settings")
+                                    .ghost()
+                                    .icon(IconName::Settings)
+                                    .tooltip(lang.pick("設定", "Settings"))
+                                    .on_click(cx.listener(Self::open_settings)),
+                            )
+                            .child(
+                                Button::new("open-about")
+                                    .ghost()
+                                    .icon(IconName::Info)
+                                    .tooltip("About")
+                                    .on_click(cx.listener(Self::open_about)),
+                            ),
+                    ),
+            )
+            .child(h_flex().flex_1().min_w_0().h_full().children(
+                self.columns.iter().enumerate().map(|(index, pane)| {
                     let column_id = pane.id;
                     // 要素フルスクリーン中はWebKitがWebViewを専用ウィンドウへ移している。
                     // GPUIのフレーム更新で列サイズへ戻さないよう、全画面中は配置から外す。
@@ -1667,8 +1667,16 @@ impl Render for AppView {
                         column = column.border_l_1().border_color(cx.theme().border);
                     }
                     column
-                })),
-        )
+                }),
+            ));
+
+        // 開発ビルドと配布版を見分けられるよう、レイアウトへ影響させず下部中央へ重ねる。
+        #[cfg(debug_assertions)]
+        // deferred の既定優先度で祖先の後に描画する。ダイアログ等のオーバーレイより前面に出ないよう、
+        // 優先度は上げない。
+        let root = root.child(deferred(Self::dev_badge(lang)));
+
+        root
     }
 }
 
@@ -1735,6 +1743,38 @@ impl AppView {
             in_perform.set(false);
         });
     }
+    /// デバッグビルドでだけ画面下部中央に表示するフローティングバッジ。
+    ///
+    /// Why not タイトルバーに置くか: このアプリには専用のツールバーが無く、
+    /// 各列のWebViewが下端まで広がるため、重ねて表示できるのは画面下部だけ。
+    #[cfg(debug_assertions)]
+    fn dev_badge(lang: Lang) -> impl IntoElement {
+        div()
+            .id("dev-badge")
+            // ウィンドウ全体を覆う絶対配置のコンテナで下端へ寄せる。
+            // ページがスクロールしても GPUI のルートに固定されるため位置は変わらない。
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .items_center()
+            .pb(px(20.))
+            .child(
+                div()
+                    .rounded_full()
+                    .bg(gpui_kit::rgb(0xffa500))
+                    .text_color(gpui_kit::rgb(0x1a1a1a))
+                    .px(px(14.))
+                    .py(px(4.))
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .child(lang.pick("開発モード", "Dev Mode")),
+            )
+    }
+
     fn update_pill(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         if self.update_pill_dismissed {
             return div().into_any_element();
