@@ -231,10 +231,14 @@ unsafe extern "C-unwind" fn sns_download_image(this: &AnyObject, _sel: Sel, _sen
     );
     let handler = block2::RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
         if !error.is_null() {
+            // SAFETY: error は WebKit の完了コールバックで渡された有効な NSError ポインタ。
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let message = unsafe { (*error).localizedDescription() };
             eprintln!("context menu: failed to read image URL: {message}");
             return;
         }
+        // SAFETY: value は WebKit の完了コールバックで渡された有効な JavaScript の結果ポインタ。
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let Some(value) = (unsafe { value.as_ref() }) else {
             return;
         };

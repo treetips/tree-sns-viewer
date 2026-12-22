@@ -108,9 +108,9 @@ fn image_download_delegate() -> Retained<ImageDownloadDelegate> {
             let delegate = main_thread
                 .alloc::<ImageDownloadDelegate>()
                 .set_ivars(ImageDownloadDelegateIvars);
-            // SAFETY: 確保したインスタンスを NSObject の init で初期化する。
-            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
             let delegate: Retained<ImageDownloadDelegate> =
+                // SAFETY: 確保したインスタンスを NSObject の init で初期化する。
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { msg_send![super(delegate), init] };
             *slot = Some(delegate);
         }
