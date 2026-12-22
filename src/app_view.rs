@@ -319,6 +319,9 @@ impl AppView {
         let async_for_fullscreen = cx.to_async();
         let mut builder = wry::WebViewBuilder::new()
             .with_url(service.home_url())
+            // 画像の右クリック保存とFinderへのドラッグ保存はページの要素情報が要るため、
+            // ページのスクリプトより先にコンテキストメニュー/ドラッグのフックを入れる。
+            .with_initialization_script(crate::context_menu::IMAGE_SUPPORT_SCRIPT)
             // 2本指の横スクロールをページ端のスワイプとしてWKWebViewに処理させる。
             // Why not GPUI側のナビゲーション入力だけか: 横スクロールは
             // ScrollWheelとして届くため、標準ジェスチャを有効にしないと戻る・進むにならない。
