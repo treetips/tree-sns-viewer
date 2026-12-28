@@ -151,6 +151,7 @@ fn start_titlebar_drag() {
         DRAG_MONITOR.with(|slot| {
             if let Some(monitor) = slot.borrow_mut().take() {
                 // SAFETY: このハンドラを登録したモニターを同じメインスレッドで外す。
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
                 unsafe { NSEvent::removeMonitor(&monitor) };
             }
         });
@@ -174,6 +175,7 @@ fn start_titlebar_drag() {
     let initial_origin = window.frame().origin;
     let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
         // SAFETY: AppKit がメインスレッドで有効なイベントを渡す。
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         let event_ref = unsafe { event.as_ref() };
         match event_ref.r#type() {
             NSEventType::LeftMouseDragged => {
@@ -193,6 +195,7 @@ fn start_titlebar_drag() {
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
     // SAFETY: ブロックはモニター登録中ずっと有効で、解除後に解放される。
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if let Some(monitor) =
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
     {

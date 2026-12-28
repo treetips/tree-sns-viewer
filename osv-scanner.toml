@@ -39,3 +39,8 @@ reason = "zbus_names は unmaintained アドバイザリ（修正版なし）。
 id = "RUSTSEC-2026-0372"
 effectiveUntil = 2027-12-19
 reason = "zvariant_derive は unmaintained アドバイザリ（修正版なし）。zvariant の proc-macro で Linux アクセシビリティ経由の間接依存であり、macOS ビルドの依存グラフには含まれない。"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0724"
+effectiveUntil = 2027-12-19
+reason = "zbus の脆弱性（修正は 6.9.0）。zbus は gpui_platform_linux / accesskit_unix / ashpd 経由の Linux 向け間接依存で macOS ビルドの依存グラフに含まれず、この API は使用しない。上流の Linux 依存更新で解消する。"
