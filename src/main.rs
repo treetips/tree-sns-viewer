@@ -6,7 +6,6 @@ mod auto_reload;
 mod context_menu;
 mod dom_health;
 mod download;
-mod flowing_light;
 mod i18n;
 mod key_equivalent;
 mod settings;
