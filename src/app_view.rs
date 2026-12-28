@@ -127,6 +127,96 @@ fn clamp_origin(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
     }
 }
 
+/// タイトルバーのドラッグを自前で処理する。
+///
+/// Why not `Window::start_window_move` か: 内部で呼ぶ `performWindowDragWithEvent:` が
+/// macOS 27.2 でウィンドウを動かせないことがあるため、マウスの移動量から
+/// ネイティブウィンドウの位置を直接更新する。
+#[cfg(target_os = "macos")]
+fn start_titlebar_drag() {
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventType};
+    use objc2_foundation::NSPoint;
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+
+    thread_local! {
+        static DRAG_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    }
+
+    fn stop_monitor() {
+        DRAG_MONITOR.with(|slot| {
+            if let Some(monitor) = slot.borrow_mut().take() {
+                // SAFETY: このハンドラを登録したモニターを同じメインスレッドで外す。
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { NSEvent::removeMonitor(&monitor) };
+            }
+        });
+    }
+
+    // 前回のドラッグが非アクティブ化などで mouseUp を取り逃していた場合に備えて外す。
+    stop_monitor();
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(window) = app
+        .currentEvent()
+        .and_then(|event| event.window(mtm))
+        .or_else(|| app.keyWindow())
+    else {
+        return;
+    };
+    let initial_mouse = NSEvent::mouseLocation();
+    let initial_origin = window.frame().origin;
+    let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // SAFETY: AppKit がメインスレッドで有効なイベントを渡す。
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        let event_ref = unsafe { event.as_ref() };
+        match event_ref.r#type() {
+            NSEventType::LeftMouseDragged => {
+                let current = NSEvent::mouseLocation();
+                let origin = NSPoint::new(
+                    initial_origin.x + (current.x - initial_mouse.x),
+                    initial_origin.y + (current.y - initial_mouse.y),
+                );
+                window.setFrameOrigin(origin);
+            }
+            // mouseUp を取り逃した後に次の押下が来たら、古いドラッグを終了する。
+            NSEventType::LeftMouseUp | NSEventType::LeftMouseDown => stop_monitor(),
+            _ => {}
+        }
+        event.as_ptr()
+    });
+    let mask =
+        NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+    // SAFETY: ブロックはモニター登録中ずっと有効で、解除後に解放される。
+    if let Some(monitor) =
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
+    {
+        DRAG_MONITOR.with(|slot| *slot.borrow_mut() = Some(monitor));
+    }
+}
+
+/// 設定ウィンドウの保存配置を使うか決める。
+/// メインウィンドウが別ディスプレイへ移動している場合は、保存配置を捨てて
+/// メインウィンドウと同じディスプレイの中央に開く。
+fn settings_placement_for_display(
+    restored: Option<(Bounds<Pixels>, DisplayId)>,
+    main_display: Option<DisplayId>,
+) -> Option<(Bounds<Pixels>, DisplayId)> {
+    match (restored, main_display) {
+        (Some((bounds, display)), Some(main)) if display == main => Some((bounds, display)),
+        (Some((bounds, display)), None) => Some((bounds, display)),
+        _ => None,
+    }
+}
+
 /// ページの要素フルスクリーン開始・終了を伝えるIPCメッセージを解釈する。
 fn parse_fullscreen_message(message: &str) -> Option<bool> {
     match message.trim() {
@@ -1100,16 +1190,29 @@ impl AppView {
                 self.settings_window = Some(handle);
             }
         }
+        let main_display_id = window.display(cx).map(|display| display.id());
         if let Some(handle) = self.settings_window {
             let page = self.settings_page.clone();
-            let result = handle.update(cx, |_, window, cx| {
-                if let Some(page) = &page {
-                    page.update(cx, |page, cx| page.select_section(section, cx));
-                }
-                window.activate_window();
-            });
-            if result.is_ok() {
+            let same_display = handle
+                .update(cx, |_, settings_window, cx| {
+                    let current_display_id = settings_window.display(cx).map(|d| d.id());
+                    if main_display_id.is_some() && current_display_id != main_display_id {
+                        return false;
+                    }
+                    if let Some(page) = &page {
+                        page.update(cx, |page, cx| page.select_section(section, cx));
+                    }
+                    settings_window.activate_window();
+                    true
+                })
+                .unwrap_or(false);
+            if same_display {
                 return;
+            }
+            // 別ディスプレイに残っている設定ウィンドウは閉じ、メインウィンドウの
+            // ディスプレイ中央に開き直す。見えない側で前面になっても操作できないため。
+            if let Some(handle) = self.settings_window {
+                let _ = handle.update(cx, |_, settings_window, _| settings_window.remove_window());
             }
             self.settings_window = None;
             self.settings_page = None;
@@ -1130,23 +1233,22 @@ impl AppView {
             width: px(saved_size.0),
             height: px(saved_size.1),
         };
-        // 保存した配置があればそのまま復元する。無ければメインウィンドウと同じディスプレイの中央に開く。
-        // Why not 常にメイン側の中央か: 前回閉じた位置とディスプレイで開くほうが作業位置を保てるため。
-        let (window_bounds, display_id) = match restored_placement(
+        // メインウィンドウと同じディスプレイでは前回の位置を復元し、別ディスプレイや
+        // 保存が無い場合は、メインウィンドウのディスプレイ中央に開く。
+        let restored = restored_placement(
             self.settings.settings_window_origin(),
             self.settings.settings_window_display_uuid(),
             saved_size,
             cx,
-        ) {
-            Some((bounds, display_id)) => (WindowBounds::Windowed(bounds), Some(display_id)),
-            None => {
-                let display_id = window.display(cx).map(|display| display.id());
-                (
-                    WindowBounds::Windowed(Bounds::centered(display_id, size, cx)),
-                    display_id,
-                )
-            }
-        };
+        );
+        let (window_bounds, display_id) =
+            match settings_placement_for_display(restored, main_display_id) {
+                Some((bounds, display_id)) => (WindowBounds::Windowed(bounds), Some(display_id)),
+                None => (
+                    WindowBounds::Windowed(Bounds::centered(main_display_id, size, cx)),
+                    main_display_id,
+                ),
+            };
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             display_id,
@@ -1590,12 +1692,14 @@ impl Render for AppView {
                     .border_b_1()
                     .border_color(cx.theme().title_bar_border)
                     .bg(cx.theme().title_bar)
-                    // Why not gpui-component の TitleBar か: mouse_move で
-                    // start_window_move を呼ぶため dragged イベントが渡り、ディスプレイを
-                    // 跨いだ瞬間に位置がずれる。mouseDown から直接呼ぶことで防ぐ。
+                    // Why not gpui-component の TitleBar か: 標準のタイトルバー移動は
+                    // dragged イベントでディスプレイ跨ぎの位置がずれ、start_window_move は
+                    // macOS 27.2 でウィンドウを動かせないことがあるため、自前で移動する。
+                    // 子ボタンは mouseDown で default_prevented にするため、ボタン押下では
+                    // ウィンドウ移動を開始しない。
                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                         if !window.default_prevented() {
-                            window.start_window_move();
+                            start_titlebar_drag();
                         }
                     })
                     .on_double_click(|_, window, _| {
@@ -1892,6 +1996,23 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_placement_is_restored_only_on_the_main_display() {
+        let bounds = Bounds::new(
+            Point::new(px(10.0), px(20.0)),
+            Size::new(px(300.0), px(200.0)),
+        );
+        let saved = Some((bounds, DisplayId::new(1)));
+        assert_eq!(
+            settings_placement_for_display(saved, Some(DisplayId::new(1))),
+            Some((bounds, DisplayId::new(1)))
+        );
+        assert_eq!(
+            settings_placement_for_display(saved, Some(DisplayId::new(2))),
+            None
+        );
+    }
 
     #[test]
     fn fullscreen_ipc_messages_are_parsed() {

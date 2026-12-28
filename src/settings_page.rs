@@ -21,7 +21,6 @@ use gpui_kit::{
 };
 
 use crate::app_view::{window_border_color, AppView, InstallPhase, UpdateState};
-use crate::flowing_light::FlowingLightFrame;
 use crate::i18n::Lang;
 use crate::settings::{Settings as AppSettings, SnsService};
 use crate::update;
@@ -479,54 +478,52 @@ impl SettingsPage {
             SettingsSection::BlueskySettings => cx.theme().primary,
             SettingsSection::About => cx.theme().muted_foreground,
         };
-        FlowingLightFrame::with_radius(
-            section.id(),
-            selected,
-            px(8.0),
-            h_flex()
-                .id(section.id())
-                .w_full()
-                .h(px(36.0))
-                .px_2()
-                .gap_3()
-                .items_center()
-                .rounded(px(8.0))
-                .cursor_pointer()
-                .when(selected, |this| this.bg(cx.theme().accent))
-                .when(!selected, |this| {
-                    this.hover(|this| this.bg(cx.theme().accent.opacity(0.6)))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_section(section, cx);
-                }))
-                .child(
-                    div()
-                        .size_7()
-                        .flex_shrink_0()
-                        .rounded(px(7.0))
-                        .bg(tile_color)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(section.icon())
-                                .xsmall()
-                                .text_color(cx.theme().primary_foreground),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .when(selected, |this| this.font_medium())
-                        .text_color(if selected {
-                            cx.theme().accent_foreground
-                        } else {
-                            cx.theme().foreground
-                        })
-                        .child(section.label(lang)),
-                ),
-        )
-        .into_any_element()
+        h_flex()
+            .id(section.id())
+            .w_full()
+            .h(px(36.0))
+            .px_2()
+            .gap_3()
+            .items_center()
+            .rounded(px(8.0))
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(cx.theme().tokens.sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+            })
+            .when(!selected, |this| {
+                this.hover(|this| this.bg(cx.theme().tokens.sidebar_accent.opacity(0.6)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_section(section, cx);
+            }))
+            .child(
+                div()
+                    .size_7()
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .bg(tile_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(section.icon())
+                            .xsmall()
+                            .text_color(cx.theme().primary_foreground),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .when(selected, |this| this.font_medium())
+                    .text_color(if selected {
+                        cx.theme().sidebar_accent_foreground
+                    } else {
+                        cx.theme().sidebar_foreground
+                    })
+                    .child(section.label(lang)),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -538,8 +535,9 @@ impl SettingsPage {
             .gap_1()
             .p_3()
             .border_r_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().muted)
+            .border_color(cx.theme().sidebar_border)
+            .bg(cx.theme().tokens.sidebar)
+            .text_color(cx.theme().sidebar_foreground)
             .child(
                 h_flex()
                     .gap_3()

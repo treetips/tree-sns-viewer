@@ -4,7 +4,7 @@ set -euo pipefail
 # Open Code Review を実行する。モデルと推論量は固定する
 # （docs/design/code-review.md の選定ルール）。
 # 設定は一時的なものとし、終了時に必ず元へ戻す。
-model="deepseek-v4.1-flash-fast"
+model="kimi-k3.2-flash"
 
 config="$HOME/.opencodereview/config.json"
 if [ ! -f "$config" ]; then

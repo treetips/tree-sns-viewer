@@ -11,7 +11,7 @@
 
 ## モデルの選定ルール
 
-1. DeepSeek V4.1 Flash 1214 Fast（`deepseek-v4.1-flash-fast`）に固定する。推論量は `high` に固定する（`scripts/ocr-review` が設定する）。
+1. Kimi K3.2 Flash（`kimi-k3.2-flash`）に固定する。推論量は `high` に固定する（`scripts/ocr-review` が設定する）。
 
 ## 運用
 
