@@ -195,8 +195,8 @@ fn start_titlebar_drag() {
     let mask =
         NSEventMask::LeftMouseDown | NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
     // SAFETY: ブロックはモニター登録中ずっと有効で、解除後に解放される。
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
     if let Some(monitor) =
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
         unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }
     {
         DRAG_MONITOR.with(|slot| *slot.borrow_mut() = Some(monitor));
