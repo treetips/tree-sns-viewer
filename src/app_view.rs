@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{
     h_flex, v_flex, window_corner_radii, ActiveTheme, Icon, IconName, InteractiveElementExt as _,
@@ -20,9 +21,10 @@ use gpui_kit::{
 use gpui_webview::WebView;
 
 use crate::auto_reload::{
-    ads_script, auto_reload_script_for, periodic_reload_script_for, select_following_sort_script,
+    ads_script, auto_reload_script_for, reset_probe_script_for, select_following_sort_script,
     select_home_tab_script_for, video_script,
 };
+use crate::flowing_light::FlowingLightFrame;
 use crate::i18n::Lang;
 use crate::settings::{webview_zoom, Settings as AppSettings, SnsService};
 use crate::settings_page::{SettingsPage, SettingsSection};
@@ -226,6 +228,28 @@ fn parse_fullscreen_message(message: &str) -> Option<bool> {
     }
 }
 
+/// WebViewのページから届くIPCメッセージ。
+enum WebViewIpcMessage {
+    Fullscreen(bool),
+    ResetProbe { generation: u64, ready: bool },
+}
+
+fn parse_ipc_message(message: &str) -> Option<WebViewIpcMessage> {
+    let message = message.trim();
+    if let Some(active) = parse_fullscreen_message(message) {
+        return Some(WebViewIpcMessage::Fullscreen(active));
+    }
+    let rest = message.strip_prefix("sns-reset-probe:")?;
+    let (generation, status) = rest.split_once(':')?;
+    let generation = generation.parse().ok()?;
+    let ready = match status {
+        "ready" => true,
+        "blocked" => false,
+        _ => return None,
+    };
+    Some(WebViewIpcMessage::ResetProbe { generation, ready })
+}
+
 /// 要素フルスクリーン中はWebKitがWebViewを専用の全画面ウィンドウへ移す。
 ///
 /// Why not GPUIの配置更新に任せるか: GPUIは毎フレームWebViewのフレームを元の列サイズへ
@@ -302,8 +326,15 @@ struct ColumnPane {
     /// GPUI側の配置更新でWebViewのフレームを元の列サイズへ上書きしないよう描画を止める。
     page_fullscreen: bool,
     page_loaded_at: Instant,
-    periodic_reload_requested_at: Option<Instant>,
+    /// 定期リロードでWebViewプロセスをリセット中の世代。Noneなら通常表示。
+    reloading: Option<u64>,
     last_auto_reload_at: Instant,
+}
+
+/// 全列の状態確認を集めてWebViewプロセスをリセットするための進行状態。
+struct ResetProbe {
+    generation: u64,
+    ready_columns: Vec<u64>,
 }
 
 pub struct AppView {
@@ -324,6 +355,9 @@ pub struct AppView {
     _update_task: Option<Task<()>>,
     _pill_task: Option<Task<()>>,
     _window_save_task: Option<Task<()>>,
+    pending_reset_probe: Option<ResetProbe>,
+    reset_probe_generation: u64,
+    reset_generation: u64,
 }
 
 impl AppView {
@@ -342,7 +376,7 @@ impl AppView {
                 webview,
                 page_fullscreen: false,
                 page_loaded_at: Instant::now(),
-                periodic_reload_requested_at: None,
+                reloading: None,
                 last_auto_reload_at: Instant::now(),
             });
         }
@@ -386,6 +420,9 @@ impl AppView {
             _update_task: None,
             _pill_task: None,
             _window_save_task: None,
+            pending_reset_probe: None,
+            reset_probe_generation: 0,
+            reset_generation: 0,
         };
         apply_appearance(&view.settings, cx);
         view.apply_webview_theme(cx);
@@ -407,6 +444,8 @@ impl AppView {
         let async_for_handler = cx.to_async();
         let weak_for_fullscreen = cx.weak_entity();
         let async_for_fullscreen = cx.to_async();
+        let weak_for_ipc = cx.weak_entity();
+        let async_for_ipc = cx.to_async();
         let mut builder = wry::WebViewBuilder::new()
             .with_url(service.home_url())
             // 画像の右クリック保存とFinderへのドラッグ保存はページの要素情報が要るため、
@@ -426,21 +465,34 @@ impl AppView {
             // Why not 既定の Downloads へそのまま保存するか: 保存されたことに
             // 気づけないため、保存パネルで場所と名前を選べるようにする。
             .with_download_started_handler(|_, path| crate::download::confirm_destination(path))
-            .with_ipc_handler(move |request| {
-                let Some(active) = parse_fullscreen_message(request.body()) else {
-                    return;
-                };
-                let weak = weak_for_fullscreen.clone();
-                let async_cx = async_for_fullscreen.clone();
-                async_cx
-                    .spawn(async move |cx| {
-                        if let Some(view) = weak.upgrade() {
-                            view.update(cx, |view, cx| {
-                                view.set_page_fullscreen(column_id, active, cx)
-                            });
-                        }
-                    })
-                    .detach();
+            .with_ipc_handler(move |request| match parse_ipc_message(request.body()) {
+                Some(WebViewIpcMessage::Fullscreen(active)) => {
+                    let weak = weak_for_fullscreen.clone();
+                    let async_cx = async_for_fullscreen.clone();
+                    async_cx
+                        .spawn(async move |cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.set_page_fullscreen(column_id, active, cx)
+                                });
+                            }
+                        })
+                        .detach();
+                }
+                Some(WebViewIpcMessage::ResetProbe { generation, ready }) => {
+                    let weak = weak_for_ipc.clone();
+                    let async_cx = async_for_ipc.clone();
+                    async_cx
+                        .spawn(async move |cx| {
+                            if let Some(view) = weak.upgrade() {
+                                view.update(cx, |view, cx| {
+                                    view.on_reset_probe_result(column_id, generation, ready, cx)
+                                });
+                            }
+                        })
+                        .detach();
+                }
+                None => {}
             })
             .with_on_page_load_handler(move |event, url| {
                 let phase = match event {
@@ -802,7 +854,21 @@ impl AppView {
         let service = self.columns[column_index].service;
         self.set_page_fullscreen(column_id, false, cx);
         self.columns[column_index].page_loaded_at = Instant::now();
-        self.columns[column_index].periodic_reload_requested_at = None;
+        self.columns[column_index].last_auto_reload_at = Instant::now();
+        let reloading_generation = self.columns[column_index].reloading;
+        if let Some(generation) = reloading_generation {
+            cx.spawn(async move |this, cx| {
+                // 読み込み完了直後はページ側の描画がまだ空のことがあるため、
+                // 少し待ってからスケルトンを外す。
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.finish_column_reload(column_id, generation, cx);
+                });
+            })
+            .detach();
+        }
         self.apply_video_script(cx, column_index);
         self.apply_ads_script(cx, column_index);
         self.apply_home_tab_script(cx, column_index);
@@ -834,21 +900,24 @@ impl AppView {
     /// 設定した間隔で最新ポストを自動読み込みするタスクを開始する。
     /// 列ごとに経過時間を判定するため、巡回は全列の最小間隔で行う。
     fn start_auto_reload(&mut self, cx: &mut Context<Self>) {
-        let tick = self
-            .columns
-            .iter()
-            .map(|pane| {
-                Duration::from_secs(self.settings.platform(pane.service).reload_interval_secs())
-            })
-            .min()
-            .unwrap_or_else(|| Duration::from_secs(crate::settings::DEFAULT_RELOAD_INTERVAL_SECS));
+        let services: Vec<SnsService> = self.columns.iter().map(|pane| pane.service).collect();
+        let tick = auto_reload_tick(&services, &self.settings);
         self._auto_reload_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(tick).await;
             let _ = this.update(cx, |view, cx| {
+                let mut periodic_due = false;
                 for column_index in 0..view.columns.len() {
+                    if view.columns[column_index].reloading.is_some() {
+                        continue;
+                    }
                     // 表示中のタブは自動読み込みでは切り替えない。タブの適用は起動時と設定変更時に行う。
                     let service = view.columns[column_index].service;
                     let platform = view.settings.platform(service).clone();
+                    let periodic_after =
+                        Duration::from_secs(platform.periodic_reload_interval_minutes() * 60);
+                    if view.columns[column_index].page_loaded_at.elapsed() >= periodic_after {
+                        periodic_due = true;
+                    }
                     if view.columns[column_index].last_auto_reload_at.elapsed()
                         < Duration::from_secs(platform.reload_interval_secs())
                     {
@@ -860,22 +929,161 @@ impl AppView {
                         view.apply_following_sort_with_retries(cx, pane_id);
                     }
                     view.evaluate_on(cx, column_index, &auto_reload_script_for(service));
-                    // 定期リロードは最後に評価する。先に評価するとフルリロードを打ち消す可能性があるため。
-                    let periodic_after =
-                        Duration::from_secs(platform.periodic_reload_interval_hours() * 60 * 60);
-                    let reload_pending = view.columns[column_index]
-                        .periodic_reload_requested_at
-                        .is_some_and(|at| at.elapsed() < Duration::from_secs(300));
-                    if view.columns[column_index].page_loaded_at.elapsed() >= periodic_after
-                        && !reload_pending
-                    {
-                        view.columns[column_index].periodic_reload_requested_at =
-                            Some(Instant::now());
-                        view.evaluate_on(cx, column_index, &periodic_reload_script_for(service));
-                    }
+                }
+                if periodic_due
+                    && view.pending_reset_probe.is_none()
+                    && !view.any_column_reloading()
+                {
+                    view.start_reset_probe(cx);
                 }
             });
         }));
+    }
+
+    fn any_column_reloading(&self) -> bool {
+        self.columns.iter().any(|pane| pane.reloading.is_some())
+    }
+
+    /// 全列にリセット可否を問い合わせる。全列が先頭付近などで可能ならプロセスをリセットする。
+    fn start_reset_probe(&mut self, cx: &mut Context<Self>) {
+        if self.columns.is_empty() || self.any_column_reloading() {
+            return;
+        }
+        self.reset_probe_generation = self.reset_probe_generation.wrapping_add(1);
+        let generation = self.reset_probe_generation;
+        self.pending_reset_probe = Some(ResetProbe {
+            generation,
+            ready_columns: Vec::new(),
+        });
+        for column_index in 0..self.columns.len() {
+            let service = self.columns[column_index].service;
+            let script = reset_probe_script_for(service, generation);
+            self.evaluate_on(cx, column_index, &script);
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(10))
+                .await;
+            let _ = this.update(cx, |view, _| {
+                if view
+                    .pending_reset_probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.generation == generation)
+                {
+                    view.pending_reset_probe = None;
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_reset_probe_result(
+        &mut self,
+        column_id: u64,
+        generation: u64,
+        ready: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(probe) = self.pending_reset_probe.as_ref() else {
+            return;
+        };
+        if probe.generation != generation {
+            return;
+        }
+        if !ready || !self.columns.iter().any(|pane| pane.id == column_id) {
+            self.pending_reset_probe = None;
+            return;
+        }
+        let all_ready = {
+            let probe = self.pending_reset_probe.as_mut().expect("probe exists");
+            if !probe.ready_columns.contains(&column_id) {
+                probe.ready_columns.push(column_id);
+            }
+            probe.ready_columns.len() >= self.columns.len()
+                && self
+                    .columns
+                    .iter()
+                    .all(|pane| probe.ready_columns.contains(&pane.id))
+        };
+        if all_ready {
+            self.pending_reset_probe = None;
+            self.perform_webview_reset(cx);
+        }
+    }
+
+    /// WebContentプロセスを終了させ、各列の最後のURLを新しいプロセスで読み込む。
+    fn perform_webview_reset(&mut self, cx: &mut Context<Self>) {
+        if self.columns.is_empty() || self.any_column_reloading() {
+            return;
+        }
+        self.reset_generation = self.reset_generation.wrapping_add(1);
+        let generation = self.reset_generation;
+        let mut urls = Vec::with_capacity(self.columns.len());
+        for pane in &mut self.columns {
+            let home_url = pane.service.home_url().to_string();
+            let mut current_url = None;
+            pane.webview.update(cx, |view, _| {
+                current_url = view.raw().url().ok().filter(|url| !url.is_empty());
+                view.hide();
+            });
+            urls.push(current_url.unwrap_or(home_url));
+            pane.reloading = Some(generation);
+        }
+        let mut killed = false;
+        for pane in &self.columns {
+            pane.webview.update(cx, |view, _| {
+                if crate::webview_process::kill_web_content_process(view.raw()) {
+                    killed = true;
+                }
+            });
+        }
+        eprintln!("web content process reset: generation={generation} killed={killed}");
+        for (pane, url) in self.columns.iter().zip(urls.iter()) {
+            let url = url.clone();
+            pane.webview.update(cx, |view, _| {
+                view.load_url(&url);
+            });
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(15))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.finish_reloads_after_timeout(generation, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_column_reload(&mut self, column_id: u64, generation: u64, cx: &mut Context<Self>) {
+        let Some(column_index) = self.column_index_by_id(column_id) else {
+            return;
+        };
+        if self.columns[column_index].reloading != Some(generation) {
+            return;
+        }
+        self.finish_reload_at(column_index, cx);
+    }
+
+    fn finish_reloads_after_timeout(&mut self, generation: u64, cx: &mut Context<Self>) {
+        for column_index in 0..self.columns.len() {
+            if self.columns[column_index].reloading == Some(generation) {
+                // タイムアウト直後に次の定期リセットが再発火しないよう、基準時刻を更新する。
+                self.columns[column_index].page_loaded_at = Instant::now();
+                self.columns[column_index].last_auto_reload_at = Instant::now();
+                self.finish_reload_at(column_index, cx);
+            }
+        }
+    }
+
+    fn finish_reload_at(&mut self, column_index: usize, cx: &mut Context<Self>) {
+        self.columns[column_index].reloading = None;
+        if !self.install_dialog_open && !self.columns[column_index].page_fullscreen {
+            let webview = self.columns[column_index].webview.clone();
+            webview.update(cx, |view, _| view.show());
+        }
+        cx.notify();
     }
 
     pub(crate) fn apply_reload_interval(
@@ -903,19 +1111,20 @@ impl AppView {
         value: f64,
         cx: &mut Context<Self>,
     ) {
-        let hours = value.max(0.0).round() as u64;
-        if hours
+        let minutes = value.max(0.0).round() as u64;
+        if minutes
             == self
                 .settings
                 .platform(service)
-                .periodic_reload_interval_hours()
+                .periodic_reload_interval_minutes()
         {
             return;
         }
         self.settings
             .platform_mut(service)
-            .set_periodic_reload_interval_hours(hours);
+            .set_periodic_reload_interval_minutes(minutes);
         self.save_settings();
+        self.start_auto_reload(cx);
         cx.notify();
         self.notify_settings_page(cx);
     }
@@ -1084,6 +1293,7 @@ impl AppView {
         if !self.settings.add_column() {
             return;
         }
+        self.pending_reset_probe = None;
         let service = SnsService::X;
         let column_id = self.next_column_id;
         self.next_column_id += 1;
@@ -1094,7 +1304,7 @@ impl AppView {
             webview,
             page_fullscreen: false,
             page_loaded_at: Instant::now(),
-            periodic_reload_requested_at: None,
+            reloading: None,
             last_auto_reload_at: Instant::now(),
         });
         self.apply_webview_theme(cx);
@@ -1116,6 +1326,7 @@ impl AppView {
         if !self.settings.set_column_service(column_index, service) {
             return;
         }
+        self.pending_reset_probe = None;
         let column_id = self.next_column_id;
         self.next_column_id += 1;
         let webview = Self::build_webview(window, cx, service, column_id);
@@ -1125,7 +1336,7 @@ impl AppView {
             webview,
             page_fullscreen: false,
             page_loaded_at: Instant::now(),
-            periodic_reload_requested_at: None,
+            reloading: None,
             last_auto_reload_at: Instant::now(),
         };
         self.apply_webview_theme(cx);
@@ -1141,6 +1352,7 @@ impl AppView {
         if !self.settings.remove_column(column_index) {
             return;
         }
+        self.pending_reset_probe = None;
         self.columns.remove(column_index);
         self.save_settings();
         self.start_auto_reload(cx);
@@ -1149,6 +1361,9 @@ impl AppView {
     }
     fn set_webview_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         for pane in &self.columns {
+            if visible && pane.reloading.is_some() {
+                continue;
+            }
             let webview = pane.webview.clone();
             webview.update(cx, |view, _| {
                 if visible {
@@ -1656,6 +1871,138 @@ impl Focusable for AppView {
     }
 }
 
+/// 自動読み込みと定期リロードの巡回間隔。どちらか短い方に合わせる。
+fn auto_reload_tick(services: &[SnsService], settings: &AppSettings) -> Duration {
+    services
+        .iter()
+        .map(|service| {
+            let platform = settings.platform(*service);
+            let reload = Duration::from_secs(platform.reload_interval_secs());
+            let periodic = Duration::from_secs(platform.periodic_reload_interval_minutes() * 60);
+            reload.min(periodic)
+        })
+        .min()
+        .unwrap_or_else(|| Duration::from_secs(crate::settings::DEFAULT_RELOAD_INTERVAL_SECS))
+}
+
+/// 定期リロード中のスケルトン表示。タイムラインのダミーと流光の更新表示を置く。
+fn reload_skeleton(column_id: u64, lang: Lang, cx: &mut Context<AppView>) -> impl IntoElement {
+    let background = cx.theme().background;
+    let foreground = cx.theme().foreground;
+    let border = cx.theme().border;
+    let pill = h_flex()
+        .items_center()
+        .gap_1()
+        .rounded_full()
+        .bg(background)
+        .px(px(14.))
+        .py(px(6.))
+        .text_sm()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(foreground)
+        .child(Icon::new(gpui_kit::assets::IconName::LoaderCircle).small())
+        .child(lang.pick("更新中", "Refreshing"));
+    let indicator = FlowingLightFrame::with_radius(
+        format!("reload-indicator-{column_id}"),
+        true,
+        px(999.0),
+        pill,
+    );
+    let cards = (0..4)
+        .map(|index| skeleton_card(index, index % 2 == 0, border))
+        .collect::<Vec<_>>();
+    v_flex()
+        .size_full()
+        .overflow_hidden()
+        .items_center()
+        .gap_3()
+        .bg(background)
+        .pt(px(16.))
+        .child(indicator)
+        .child(
+            v_flex()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .gap_3()
+                .px(px(16.))
+                .children(cards),
+        )
+}
+
+fn skeleton_card(index: usize, with_media: bool, border: gpui_kit::Hsla) -> gpui_kit::AnyElement {
+    let line = |height: f32, width: Option<f32>| {
+        let block = Skeleton::new().secondary().h(px(height)).rounded_sm();
+        match width {
+            Some(width) => block.w(px(width)),
+            None => block.w_full(),
+        }
+    };
+    let short_line = |right_inset: f32| div().w_full().pr(px(right_inset)).child(line(12.0, None));
+    let mut card = v_flex()
+        .id(("reload-skeleton-card", index))
+        .w_full()
+        .gap_3()
+        .pb(px(16.))
+        .border_b_1()
+        .border_color(border)
+        .child(
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(Skeleton::new().secondary().size(px(40.)).rounded_full())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Skeleton::new()
+                                        .secondary()
+                                        .w(px(112.))
+                                        .h(px(12.))
+                                        .rounded_sm(),
+                                )
+                                .child(
+                                    Skeleton::new()
+                                        .secondary()
+                                        .w(px(72.))
+                                        .h(px(12.))
+                                        .rounded_sm(),
+                                ),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .secondary()
+                                .w(px(88.))
+                                .h(px(10.))
+                                .rounded_sm(),
+                        ),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .child(line(12.0, None))
+                .child(short_line(48.))
+                .child(short_line(120.)),
+        );
+    if with_media {
+        card = card.child(
+            div().w_full().child(
+                Skeleton::new()
+                    .secondary()
+                    .w_full()
+                    .h(px(160.))
+                    .rounded_lg(),
+            ),
+        );
+    }
+    card.into_any_element()
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(placement) = capture_window_placement(window, cx) {
@@ -1736,6 +2083,8 @@ impl Render for AppView {
                     // GPUIのフレーム更新で列サイズへ戻さないよう、全画面中は配置から外す。
                     let webview_content = if pane.page_fullscreen {
                         div().size_full().into_any_element()
+                    } else if pane.reloading.is_some() {
+                        reload_skeleton(pane.id, lang, cx).into_any_element()
                     } else {
                         pane.webview.clone().into_any_element()
                     };
@@ -2012,6 +2361,57 @@ mod tests {
             settings_placement_for_display(saved, Some(DisplayId::new(2))),
             None
         );
+    }
+
+    #[test]
+    fn auto_reload_tick_uses_shorter_reload_or_periodic_interval() {
+        let mut settings = AppSettings::default();
+        let services = [SnsService::X];
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(120);
+        settings
+            .platform_mut(SnsService::X)
+            .set_periodic_reload_interval_minutes(1);
+        assert_eq!(
+            auto_reload_tick(&services, &settings),
+            Duration::from_secs(60)
+        );
+        settings
+            .platform_mut(SnsService::X)
+            .set_reload_interval_secs(30);
+        settings
+            .platform_mut(SnsService::X)
+            .set_periodic_reload_interval_minutes(10);
+        assert_eq!(
+            auto_reload_tick(&services, &settings),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn ipc_messages_are_parsed() {
+        assert!(matches!(
+            parse_ipc_message("sns-fullscreen:enter"),
+            Some(WebViewIpcMessage::Fullscreen(true))
+        ));
+        assert!(matches!(
+            parse_ipc_message("sns-reset-probe:12:ready"),
+            Some(WebViewIpcMessage::ResetProbe {
+                generation: 12,
+                ready: true
+            })
+        ));
+        assert!(matches!(
+            parse_ipc_message("sns-reset-probe:12:blocked"),
+            Some(WebViewIpcMessage::ResetProbe {
+                generation: 12,
+                ready: false
+            })
+        ));
+        assert!(parse_ipc_message("sns-reset-probe:x:ready").is_none());
+        assert!(parse_ipc_message("sns-reset-probe:1:unknown").is_none());
+        assert!(parse_ipc_message("other").is_none());
     }
 
     #[test]

@@ -202,9 +202,9 @@ impl SettingsPage {
         let x_periodic_interval_input = make_number_input(
             window,
             cx,
-            x_platform.periodic_reload_interval_hours(),
-            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
-            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+            x_platform.periodic_reload_interval_minutes(),
+            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_MINUTES as f64,
+            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_MINUTES as f64,
         );
         let bsky_interval_input = make_number_input(
             window,
@@ -216,9 +216,9 @@ impl SettingsPage {
         let bsky_periodic_interval_input = make_number_input(
             window,
             cx,
-            bsky_platform.periodic_reload_interval_hours(),
-            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
-            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_HOURS as f64,
+            bsky_platform.periodic_reload_interval_minutes(),
+            crate::settings::MIN_PERIODIC_RELOAD_INTERVAL_MINUTES as f64,
+            crate::settings::MAX_PERIODIC_RELOAD_INTERVAL_MINUTES as f64,
         );
 
         let text_size_slider = cx.new(|_| {
@@ -962,8 +962,8 @@ impl SettingsPage {
             .child(
                 settings_group(cx).child(setting_row(
                     lang.pick(
-                        "ページの再読み込み間隔\n（単位は時間）",
-                        "Page reload interval\n(Unit: hours)",
+                        "ページの再読み込み間隔\n（単位は分）",
+                        "Page reload interval\n(Unit: minutes)",
                     ),
                     v_flex()
                         .w_full()
@@ -978,8 +978,8 @@ impl SettingsPage {
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(lang.pick(
-                                    "ホーム画面で表示からこの時間が経ち先頭付近にいるときにページを再読み込みします。長時間の自動読み込みで蓄積する表示データを破棄するためです。",
-                                    "Reloads the page on the home timeline after this much time when near the top. Discards data accumulated by long-running auto reload.",
+                                    "ホーム画面で表示からこの分数が経ち先頭付近にいるときにページを再読み込みします。最低1分です。長時間の自動読み込みで蓄積する表示データを破棄するためです。",
+                                    "Reloads the page on the home timeline after this many minutes when near the top. Minimum 1 minute. Discards data accumulated by long-running auto reload.",
                                 )),
                         ),
                     None,
