@@ -112,8 +112,11 @@ impl SnsService {
 pub struct PlatformSettings {
     #[serde(default = "default_reload_interval_secs")]
     reload_interval_secs: u64,
-    #[serde(default = "default_periodic_reload_interval_hours")]
-    periodic_reload_interval_hours: u64,
+    #[serde(default)]
+    periodic_reload_interval_minutes: Option<u64>,
+    /// 旧時間単位の設定。読み込み時に分へ移行し、保存はしない。
+    #[serde(default, rename = "periodic_reload_interval_hours", skip_serializing)]
+    legacy_periodic_reload_interval_hours: Option<u64>,
     #[serde(default = "default_true")]
     hover_preview_enabled: bool,
     #[serde(default)]
@@ -132,7 +135,8 @@ impl Default for PlatformSettings {
     fn default() -> Self {
         Self {
             reload_interval_secs: DEFAULT_RELOAD_INTERVAL_SECS,
-            periodic_reload_interval_hours: DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS,
+            periodic_reload_interval_minutes: Some(DEFAULT_PERIODIC_RELOAD_INTERVAL_MINUTES),
+            legacy_periodic_reload_interval_hours: None,
             hover_preview_enabled: true,
             hover_preview_audio_enabled: false,
             video_auto_load_enabled: false,
@@ -147,8 +151,16 @@ impl PlatformSettings {
     /// 範囲外の数値を既定範囲に丸める。
     pub fn normalize(&mut self) {
         self.reload_interval_secs = clamp_reload_interval_secs(self.reload_interval_secs);
-        self.periodic_reload_interval_hours =
-            clamp_periodic_reload_interval_hours(self.periodic_reload_interval_hours);
+        let minutes = match self.periodic_reload_interval_minutes {
+            Some(minutes) => minutes,
+            None => self
+                .legacy_periodic_reload_interval_hours
+                .map(|hours| hours.saturating_mul(60))
+                .unwrap_or(DEFAULT_PERIODIC_RELOAD_INTERVAL_MINUTES),
+        };
+        self.periodic_reload_interval_minutes =
+            Some(clamp_periodic_reload_interval_minutes(minutes));
+        self.legacy_periodic_reload_interval_hours = None;
         self.home_tab_index = self.home_tab_index.min(HOME_TAB_FOLLOWING);
         self.following_sort_index = self.following_sort_index.min(FOLLOWING_SORT_POPULAR);
     }
@@ -161,12 +173,14 @@ impl PlatformSettings {
         self.reload_interval_secs = clamp_reload_interval_secs(secs);
     }
 
-    pub fn periodic_reload_interval_hours(&self) -> u64 {
-        self.periodic_reload_interval_hours
+    pub fn periodic_reload_interval_minutes(&self) -> u64 {
+        self.periodic_reload_interval_minutes
+            .unwrap_or(DEFAULT_PERIODIC_RELOAD_INTERVAL_MINUTES)
     }
 
-    pub fn set_periodic_reload_interval_hours(&mut self, hours: u64) {
-        self.periodic_reload_interval_hours = clamp_periodic_reload_interval_hours(hours);
+    pub fn set_periodic_reload_interval_minutes(&mut self, minutes: u64) {
+        self.periodic_reload_interval_minutes =
+            Some(clamp_periodic_reload_interval_minutes(minutes));
     }
 
     pub fn hover_preview_enabled(&self) -> bool {
@@ -250,19 +264,15 @@ pub const MIN_RELOAD_INTERVAL_SECS: u64 = 10;
 /// 再読み込み間隔の初期値（秒）。
 pub const DEFAULT_RELOAD_INTERVAL_SECS: u64 = 30;
 
-/// ページの再読み込み間隔の最低値（時間）。
-pub const MIN_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 1;
-/// ページの再読み込み間隔の最大値（時間）。
-pub const MAX_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 24;
-/// ページの再読み込み間隔の初期値（時間）。
-pub const DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS: u64 = 2;
+/// ページの再読み込み間隔の最低値（分）。
+pub const MIN_PERIODIC_RELOAD_INTERVAL_MINUTES: u64 = 1;
+/// ページの再読み込み間隔の最大値（分）。
+pub const MAX_PERIODIC_RELOAD_INTERVAL_MINUTES: u64 = 1440;
+/// ページの再読み込み間隔の初期値（分）。
+pub const DEFAULT_PERIODIC_RELOAD_INTERVAL_MINUTES: u64 = 60;
 
 fn default_reload_interval_secs() -> u64 {
     DEFAULT_RELOAD_INTERVAL_SECS
-}
-
-fn default_periodic_reload_interval_hours() -> u64 {
-    DEFAULT_PERIODIC_RELOAD_INTERVAL_HOURS
 }
 
 fn default_language_index() -> usize {
@@ -299,10 +309,10 @@ pub fn clamp_reload_interval_secs(secs: u64) -> u64 {
 }
 
 /// ページの再読み込み間隔を最低値・最大値の範囲に丸める。
-pub fn clamp_periodic_reload_interval_hours(hours: u64) -> u64 {
-    hours.clamp(
-        MIN_PERIODIC_RELOAD_INTERVAL_HOURS,
-        MAX_PERIODIC_RELOAD_INTERVAL_HOURS,
+pub fn clamp_periodic_reload_interval_minutes(minutes: u64) -> u64 {
+    minutes.clamp(
+        MIN_PERIODIC_RELOAD_INTERVAL_MINUTES,
+        MAX_PERIODIC_RELOAD_INTERVAL_MINUTES,
     )
 }
 
@@ -724,40 +734,40 @@ mod tests {
     }
 
     #[test]
-    fn periodic_reload_interval_defaults_to_2_hours_and_clamps() {
+    fn periodic_reload_interval_defaults_to_60_minutes_and_clamps() {
         let mut settings = Settings::default();
         assert_eq!(
             settings
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
-            2
+                .periodic_reload_interval_minutes(),
+            60
         );
         settings
             .platform_mut(SnsService::X)
-            .set_periodic_reload_interval_hours(0);
+            .set_periodic_reload_interval_minutes(0);
         assert_eq!(
             settings
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
+                .periodic_reload_interval_minutes(),
             1
         );
         settings
             .platform_mut(SnsService::X)
-            .set_periodic_reload_interval_hours(99999);
+            .set_periodic_reload_interval_minutes(99999);
         assert_eq!(
             settings
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
-            24
+                .periodic_reload_interval_minutes(),
+            1440
         );
         settings
             .platform_mut(SnsService::X)
-            .set_periodic_reload_interval_hours(12);
+            .set_periodic_reload_interval_minutes(720);
         assert_eq!(
             settings
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
-            12
+                .periodic_reload_interval_minutes(),
+            720
         );
     }
 
@@ -765,20 +775,48 @@ mod tests {
     fn periodic_reload_interval_in_file_is_clamped_on_load() {
         let path = temp_settings_path("periodic-clamp");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
-        std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 999 }")
+        std::fs::write(&path, "{ \"periodic_reload_interval_minutes\": 99999 }")
             .expect("write settings");
         assert_eq!(
             Settings::load_from(&path)
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
-            24
+                .periodic_reload_interval_minutes(),
+            1440
         );
-        std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 0 }").expect("write settings");
+        std::fs::write(&path, "{ \"periodic_reload_interval_minutes\": 0 }")
+            .expect("write settings");
         assert_eq!(
             Settings::load_from(&path)
                 .platform(SnsService::X)
-                .periodic_reload_interval_hours(),
+                .periodic_reload_interval_minutes(),
             1
+        );
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn legacy_periodic_reload_interval_hours_migrates_to_minutes() {
+        let path = temp_settings_path("periodic-legacy");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+        std::fs::write(&path, "{ \"periodic_reload_interval_hours\": 3 }").expect("write settings");
+        assert_eq!(
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .periodic_reload_interval_minutes(),
+            180
+        );
+        std::fs::write(
+            &path,
+            "{ \"periodic_reload_interval_hours\": 3, \"periodic_reload_interval_minutes\": 90 }",
+        )
+        .expect("write settings");
+        assert_eq!(
+            Settings::load_from(&path)
+                .platform(SnsService::X)
+                .periodic_reload_interval_minutes(),
+            90
         );
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_dir_all(parent);

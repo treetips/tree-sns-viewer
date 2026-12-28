@@ -6,11 +6,13 @@ mod auto_reload;
 mod context_menu;
 mod dom_health;
 mod download;
+mod flowing_light;
 mod i18n;
 mod key_equivalent;
 mod settings;
 mod settings_page;
 mod update;
+mod webview_process;
 
 use std::borrow::Cow;
 

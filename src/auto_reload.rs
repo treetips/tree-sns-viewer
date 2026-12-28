@@ -387,12 +387,12 @@ fn bluesky_auto_reload_script() -> String {
     );
     script
 }
-/// 長時間の表示で蓄積した表示データを破棄するための再読み込み JavaScript。
+/// WebViewプロセスをリセットしてよい状態かを判定し、結果をIPCで通知する JavaScript。
 ///
-/// 先頭判定は自動読み込みと同じ基準を使い、先頭付近でのみ再読み込みする。
-/// スクロール途中に再読み込みすると閲覧位置を奪ってしまうため。
-/// サービス別の定期再読み込みスクリプト。ホームのパスだけがサービスで異なる。
-pub fn periodic_reload_script_for(service: crate::settings::SnsService) -> String {
+/// 先頭判定は自動読み込みと同じ基準を使い、先頭付近でのみリセットする。
+/// スクロール途中にリセットすると閲覧位置を奪ってしまうため。
+/// サービス別の判定スクリプト。ホームのパスだけがサービスで異なる。
+pub fn reset_probe_script_for(service: crate::settings::SnsService, generation: u64) -> String {
     let home_guard = if service == crate::settings::SnsService::Bluesky {
         "location.pathname !== '/'"
     } else {
@@ -400,14 +400,22 @@ pub fn periodic_reload_script_for(service: crate::settings::SnsService) -> Strin
     };
     let mut script = String::from("(() => {\n");
     script.push_str(SCROLL_TOP_JS);
-    script.push_str(
+    script.push_str(&format!(
         r#"
-  if (__HOME_GUARD__) {
-    return false;
-  }
-  if (effectiveScrollTop() > 8) {
-    return false;
-  }
+  const report = (ready) => {{
+    if (window.ipc && window.ipc.postMessage) {{
+      window.ipc.postMessage(
+        'sns-reset-probe:{generation}:' + (ready ? 'ready' : 'blocked')
+      );
+    }}
+    return ready;
+  }};
+  if (__HOME_GUARD__) {{
+    return report(false);
+  }}
+  if (effectiveScrollTop() > 8) {{
+    return report(false);
+  }}
   const active = document.activeElement;
   if (
     active &&
@@ -415,17 +423,25 @@ pub fn periodic_reload_script_for(service: crate::settings::SnsService) -> Strin
       active.tagName === 'TEXTAREA' ||
       active.tagName === 'INPUT' ||
       active.tagName === 'SELECT')
-  ) {
-    return false;
-  }
-  if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {
-    return false;
-  }
-  location.reload();
-  return true;
-})()
-"#,
-    );
+  ) {{
+    return report(false);
+  }}
+  if (document.querySelector('[role="dialog"], [aria-modal="true"]')) {{
+    return report(false);
+  }}
+  const videos = Array.from(document.querySelectorAll('video'));
+  const fullscreen =
+    document.fullscreenElement ||
+    document.webkitFullscreenElement ||
+    document.webkitCurrentFullScreenElement ||
+    videos.some((video) => video.webkitDisplayingFullscreen);
+  if (fullscreen) {{
+    return report(false);
+  }}
+  return report(true);
+}})()
+"#
+    ));
     script.replace("__HOME_GUARD__", home_guard)
 }
 
@@ -1060,15 +1076,35 @@ mod tests {
     }
 
     #[test]
-    fn periodic_reload_script_guards_scroll_position() {
-        let script = periodic_reload_script_for(crate::settings::SnsService::X);
+    fn reset_probe_script_guards_scroll_position() {
+        let script = reset_probe_script_for(crate::settings::SnsService::X, 7);
         let guard = script
             .find("effectiveScrollTop() > 8")
             .expect("scroll guard");
-        let reload = script.find("location.reload()").expect("reload");
-        assert!(guard < reload, "reload must come after the scroll guard");
-        assert!(script.contains("activeElement"));
-        assert!(script.contains("[aria-modal=\"true\"]"));
+        let focus = script.find("activeElement").expect("focus guard");
+        let dialog = script.find("[aria-modal=\"true\"]").expect("dialog guard");
+        let fullscreen = script
+            .find("webkitDisplayingFullscreen")
+            .expect("fullscreen guard");
+        let ready = script.find("return report(true)").expect("ready report");
+        assert!(
+            guard < focus,
+            "focus guard must come after the scroll guard"
+        );
+        assert!(
+            focus < dialog,
+            "dialog guard must come after the focus guard"
+        );
+        assert!(
+            dialog < fullscreen,
+            "fullscreen guard must come after the dialog guard"
+        );
+        assert!(
+            fullscreen < ready,
+            "ready report must come after all guards"
+        );
+        assert!(script.contains("sns-reset-probe:7"));
+        assert!(script.contains("window.ipc.postMessage"));
     }
 
     #[test]
@@ -1126,10 +1162,10 @@ mod tests {
         assert!(auto.contains("clickActiveFeedTab"));
         assert!(auto.contains("findTabTarget"));
         assert!(auto.contains("effectiveScrollTop() > 8"));
-        let periodic = periodic_reload_script_for(SnsService::Bluesky);
-        assert!(periodic.contains("location.pathname !== '/'"));
-        assert!(!periodic.contains("__HOME_GUARD__"));
-        assert!(!periodic.contains("/home"));
+        let probe = reset_probe_script_for(SnsService::Bluesky, 1);
+        assert!(probe.contains("location.pathname !== '/'"));
+        assert!(!probe.contains("__HOME_GUARD__"));
+        assert!(!probe.contains("/home"));
         let following =
             select_home_tab_script_for(SnsService::Bluesky, crate::settings::HOME_TAB_FOLLOWING);
         assert!(following.contains("Following"));
