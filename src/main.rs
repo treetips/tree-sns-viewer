@@ -9,6 +9,7 @@ mod download;
 mod flowing_light;
 mod i18n;
 mod key_equivalent;
+mod scroll_restore;
 mod settings;
 mod settings_page;
 mod update;
