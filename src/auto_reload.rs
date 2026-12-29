@@ -231,6 +231,14 @@ const restoreTabDropdownAfterClose = (tab) => {
 
 /// 先頭判定。ウィンドウだけでなくタイムライン要素のスクロールコンテナも含めて見る。
 /// スクロール途中の操作と衝突しないよう、自動読み込みと定期リロードで同じ基準を使う。
+/// 戻る操作でスクロール位置を復元している間は自動読み込みを止める。
+/// 復元途中の一時的な先頭位置でホームリンクをクリックすると復元を壊すため。
+pub(crate) const SCROLL_RESTORE_GUARD_JS: &str = r#"
+  if (window.__snsScrollRestoring) {
+    return false;
+  }
+"#;
+
 pub(crate) const SCROLL_TOP_JS: &str = r#"
 const effectiveScrollTop = () => {
   let top =
@@ -266,6 +274,7 @@ pub fn auto_reload_script_for(service: crate::settings::SnsService) -> String {
         return bluesky_auto_reload_script();
     }
     let mut script = String::from("(() => {\n");
+    script.push_str(SCROLL_RESTORE_GUARD_JS);
     script.push_str(NORM_HELPERS_JS);
     script.push_str(PILL_DETECT_JS);
     script.push_str(HOME_LINK_JS);
@@ -301,6 +310,7 @@ pub fn auto_reload_script_for(service: crate::settings::SnsService) -> String {
 /// タブが見つからない場合は Load new posts ボタン、次に先頭でのホームリンクを試す。
 fn bluesky_auto_reload_script() -> String {
     let mut script = String::from("(() => {\n");
+    script.push_str(SCROLL_RESTORE_GUARD_JS);
     script.push_str(NORM_HELPERS_JS);
     script.push_str(HOME_LINK_JS);
     script.push_str(TAB_DETECT_JS);
@@ -410,6 +420,9 @@ pub fn reset_probe_script_for(service: crate::settings::SnsService, generation: 
     }}
     return ready;
   }};
+  if (window.__snsScrollRestoring) {{
+    return report(false);
+  }}
   if (__HOME_GUARD__) {{
     return report(false);
   }}
@@ -1073,11 +1086,17 @@ mod tests {
         assert!(
             auto_reload_script_for(crate::settings::SnsService::X).contains("effectiveScrollTop")
         );
+        assert!(
+            auto_reload_script_for(crate::settings::SnsService::X).contains("__snsScrollRestoring")
+        );
     }
 
     #[test]
     fn reset_probe_script_guards_scroll_position() {
         let script = reset_probe_script_for(crate::settings::SnsService::X, 7);
+        let restoring = script
+            .find("window.__snsScrollRestoring")
+            .expect("restore guard");
         let guard = script
             .find("effectiveScrollTop() > 8")
             .expect("scroll guard");
@@ -1087,6 +1106,10 @@ mod tests {
             .find("webkitDisplayingFullscreen")
             .expect("fullscreen guard");
         let ready = script.find("return report(true)").expect("ready report");
+        assert!(
+            restoring < guard,
+            "restore guard must come before the scroll guard"
+        );
         assert!(
             guard < focus,
             "focus guard must come after the scroll guard"
@@ -1162,6 +1185,7 @@ mod tests {
         assert!(auto.contains("clickActiveFeedTab"));
         assert!(auto.contains("findTabTarget"));
         assert!(auto.contains("effectiveScrollTop() > 8"));
+        assert!(auto.contains("__snsScrollRestoring"));
         let probe = reset_probe_script_for(SnsService::Bluesky, 1);
         assert!(probe.contains("location.pathname !== '/'"));
         assert!(!probe.contains("__HOME_GUARD__"));

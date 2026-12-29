@@ -451,6 +451,8 @@ impl AppView {
             // 画像の右クリック保存とFinderへのドラッグ保存はページの要素情報が要るため、
             // ページのスクリプトより先にコンテキストメニュー/ドラッグのフックを入れる。
             .with_initialization_script(crate::context_menu::IMAGE_SUPPORT_SCRIPT)
+            // 投稿詳細や画像ビューアから戻ったときに元のスクロール位置へ戻す。
+            .with_initialization_script(crate::scroll_restore::SCROLL_RESTORE_SCRIPT)
             // 2本指の横スクロールをページ端のスワイプとしてWKWebViewに処理させる。
             // Why not GPUI側のナビゲーション入力だけか: 横スクロールは
             // ScrollWheelとして届くため、標準ジェスチャを有効にしないと戻る・進むにならない。
